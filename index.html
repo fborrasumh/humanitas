@@ -546,6 +546,7 @@ table{border-collapse:collapse;width:100%;font-size:13.8px}th{background:var(--p
       <div class="field"><label for="citeStyle" data-i18n="Estilo de citas">Estilo de citas</label><select id="citeStyle"></select></div>
     </div>
     <div class="field" style="margin-top:12px"><label for="kw" data-i18n="Palabras clave adicionales (opcional)">Palabras clave adicionales (opcional)</label><input type="text" id="kw" placeholder="Se añaden a cada consulta de búsqueda" data-i18n-attr="placeholder:Se añaden a cada consulta de búsqueda"></div>
+    <div class="field" style="margin-top:12px"><label for="scope" data-i18n="Alcance (opcional): qué entra y qué no">Alcance (opcional): qué entra y qué no</label><input type="text" id="scope" placeholder="Por ejemplo, solo derecho español desde 1978, sin prensa" data-i18n-attr="placeholder:Por ejemplo, solo derecho español desde 1978, sin prensa"></div>
     <p class="help" data-i18n="El idioma de la revisión es independiente del idioma de la interfaz. No escribas datos personales en el tema: se enmascaran los que se detectan, pero revísalo.">El idioma de la revisión es independiente del idioma de la interfaz. No escribas datos personales en el tema: se enmascaran los que se detectan, pero revísalo.</p>
   </div>
 </section>
@@ -613,7 +614,7 @@ table{border-collapse:collapse;width:100%;font-size:13.8px}th{background:var(--p
   <div class="card" id="artExport" hidden><h3 data-i18n="Descargar">Descargar</h3><div class="actions" style="margin-top:0">
     <button class="btn btn-word" id="btnDocx" type="button"><svg class="i"><use href="#i-doc"/></svg>Word (.docx)</button>
     <button class="btn btn-ghost" id="btnMd" type="button">Markdown (.md)</button><button class="btn btn-ghost" id="btnTex" type="button">LaTeX (.tex)</button><button class="btn btn-ghost" id="btnBib" type="button">BibTeX (.bib)</button>
-    <button class="btn btn-ghost" id="btnJson" type="button"><span data-i18n="Ejecución (.json)">Ejecución (.json)</span></button><button class="btn btn-ghost" id="btnTxt" type="button"><span data-i18n="Texto (.txt)">Texto (.txt)</span></button>
+    <button class="btn btn-ghost" id="btnJson" type="button"><span data-i18n="Ejecución (.json)">Ejecución (.json)</span></button><button class="btn btn-ghost" id="btnTxt" type="button"><span data-i18n="Texto (.txt)">Texto (.txt)</span></button><button class="btn btn-ghost" id="btnFichas" type="button"><span data-i18n="Fichas de las obras (.csv)">Fichas de las obras (.csv)</span></button>
     <button class="btn btn-ghost" id="btnCopy" type="button"><svg class="i"><use href="#i-copy"/></svg><span data-i18n="Copiar">Copiar</span></button></div>
     <p class="help" data-i18n="El JSON de ejecución guarda consultas, prompts, recuentos, corpus y consumo para que la revisión se pueda reproducir y auditar. Nunca contiene tus claves.">El JSON de ejecución guarda consultas, prompts, recuentos, corpus y consumo para que la revisión se pueda reproducir y auditar. Nunca contiene tus claves.</p></div>
 </section>
@@ -759,20 +760,54 @@ const parseJ = tx => { tx = String(tx || '').trim().replace(/^```(?:json)?|```$/
 const partes = c => typeof c === 'string' ? [{t: 'text', v: c}] : c;
 function agrupa(msgs, rolA) { const o = []; for (const m of msgs.filter(m => m.role !== 'system')) { const r = m.role === 'assistant' ? rolA : 'user'; if (o.length && o.at(-1).role === r) o.at(-1).parts.push({t: 'text', v: '\n\n'}, ...partes(m.content)); else o.push({role: r, parts: [...partes(m.content)]}); } if (o.length && o[0].role !== 'user') o.unshift({role: 'user', parts: [{t: 'text', v: '.'}]}); return o; }
 const sysDe = msgs => msgs.filter(m => m.role === 'system').map(m => typeof m.content === 'string' ? m.content : m.content.map(p => p.v || '').join('')).join('\n\n');
-function httpErr(st, tx, pv, mod) {
-  if (st === 401 || st === 403 || (pv === 'gemini' && st === 400 && /API key|API_KEY/i.test(tx))) return new Error(t('{0} no reconoce tu clave. Revísala en el botón «IA».', PROV[pv].n));
-  if (st === 404 || /model_not_found|not found|does not exist/i.test(tx)) return new Error(t('Tu clave no tiene acceso al modelo «{0}». Elige otro en el botón «IA».', mod));
-  if (st === 429 && /quota|billing|credit|RESOURCE_EXHAUSTED/i.test(tx)) return new Error(t('Tu cuenta de {0} no tiene saldo o ha alcanzado su límite.', PROV[pv].n));
+/* Un 429 no significa «sin saldo»: se clasifica por el CÓDIGO de error del proveedor, no por palabras sueltas del mensaje
+   (los avisos de límite por minuto de OpenAI enlazan a la página de facturación y los de Gemini dicen «quota» aunque haya saldo). */
+function errInfo(tx) { try { const j = JSON.parse(tx), e = j.error || j; return {code: String(e.code || e.type || ''), msg: String(e.message || ''), raw: String(tx)}; } catch { return {code: '', msg: String(tx || ''), raw: String(tx || '')}; } }
+function tipo429(tx) {   // 'saldo' | 'grande' | 'dia' | 'minuto' (este último se reintenta)
+  const e = errInfo(tx);
+  if (/insufficient_quota/i.test(e.code) || /credit balance is too low/i.test(e.msg)) return 'saldo';
+  if (/request too large/i.test(e.msg)) return 'grande';
+  if (/PerMinute|per[ _]minute|tokens per min|requests per min|\b(TPM|RPM)\b/i.test(e.raw)) return 'minuto';
+  if (/PerDay|per[ _]day|requests per day|\bRPD\b/i.test(e.raw)) return 'dia';
+  if (/exceeded your current quota/i.test(e.msg)) return 'saldo';
+  return 'minuto';
+}
+function esperaDe(r, tx, k) {   // la espera que pide el proveedor (cabecera o mensaje), con un mínimo exponencial; máximo 60 s
+  let s = parseFloat(r.headers.get('retry-after')) || 0; const m = String(tx);
+  let x = m.match(/try again in (?:(\d+)m)?([\d.]+)(ms|s)/i); if (x) s = Math.max(s, (+x[1] || 0) * 60 + (x[3] === 'ms' ? +x[2] / 1000 : +x[2]));
+  x = m.match(/"retryDelay"\s*:\s*"([\d.]+)s"/); if (x) s = Math.max(s, +x[1]);
+  return Math.min(60000, Math.max(2 ** (k + 1) * 1000, s * 1000 + 500));
+}
+function httpErr(st, tx, pv, mod) { const er = httpErr0(st, tx, pv, mod); er.http = st; if (st === 429) er.tipo = tipo429(tx); if (/insufficient_quota|credit balance is too low/i.test(tx)) er.tipo = 'saldo'; return er; }
+/* errores que no se arreglan reintentando ni siguiendo con otro agente: clave, permisos, modelo, saldo o límite diario */
+const errFatal = e => !!e && (e.http === 401 || e.http === 403 || e.http === 404 || e.tipo === 'saldo' || e.tipo === 'dia');
+function httpErr0(st, tx, pv, mod) {
+  const e = errInfo(tx), det = (e.msg || e.raw).replace(/\s+/g, ' ').slice(0, 220);
+  if (st === 401 || (pv === 'gemini' && st === 400 && /API key|API_KEY/i.test(tx))) return new Error(t('{0} no reconoce tu clave. Revísala en el botón «IA».', PROV[pv].n) + ' ' + t('Mensaje del proveedor: {0}', det));
+  if (st === 403) return new Error(t('{0} reconoce tu clave pero no le permite esta operación (permisos de la clave o del proyecto, organización sin verificar o país no admitido). Mensaje del proveedor: {1}', PROV[pv].n, det));
+  if (st === 404 || /model_not_found|does not exist/i.test(tx)) return new Error(t('Tu clave no tiene acceso al modelo «{0}». Elige otro en el botón «IA».', mod) + ' ' + t('Mensaje del proveedor: {0}', det));
+  if ((st === 429 || st === 400) && /insufficient_quota|credit balance is too low/i.test(e.code + ' ' + e.msg)) return new Error(t('Tu cuenta de {0} no tiene saldo. Mensaje del proveedor: {1}', PROV[pv].n, det));
+  if (st === 429) { const k = tipo429(tx);
+    if (k === 'saldo') return new Error(t('Tu cuenta de {0} no tiene saldo. Mensaje del proveedor: {1}', PROV[pv].n, det));
+    if (k === 'grande') return new Error(t('Una sola petición supera el límite de tokens por minuto de tu cuenta de {0}. Baja «Obras al contexto del redactor» en Agentes y prompts o usa un modelo con más límite. Mensaje del proveedor: {1}', PROV[pv].n, det));
+    if (k === 'dia') return new Error(t('Has agotado el límite diario de tu cuenta de {0}. Mensaje del proveedor: {1}', PROV[pv].n, det));
+    return new Error(t('{0} sigue limitando las peticiones por minuto tras varios reintentos. Espera un minuto y continúa; si se repite, baja «Obras al contexto del redactor». Mensaje del proveedor: {1}', PROV[pv].n, det)); }
   if (st === 400 && /image|vision|multimodal|modalit/i.test(tx)) return new Error(t('El modelo «{0}» no admite imágenes. Elige uno con visión.', mod));
   return new Error(`${PROV[pv].n} ${st}: ${String(tx).slice(0, 180)}`);
 }
 async function conReintentos(fn, pv) {
-  for (let k = 0; k < 5; k++) {
+  let ult = null;
+  for (let k = 0; k < 6; k++) {
     let r; try { r = await fn(); } catch { if (k >= 2) throw new Error(t('No hay conexión con {0}.', PROV[pv].n)); await sleep(1500); continue; }
     if (r.ok) return r;
-    if (r.status === 429 || r.status >= 500) { const tx = await r.clone().text(); if (r.status === 429 && /quota|billing|credit/i.test(tx)) return r; await sleep(2 ** (k + 1) * 1000); continue; }
+    if (r.status === 429 || r.status >= 500) {
+      const tx = await r.clone().text();
+      if (r.status === 429 && tipo429(tx) !== 'minuto') return r;   // sin saldo, límite diario o petición demasiado grande: reintentar no sirve
+      ult = r; if (k < 5) { const w = r.status === 429 ? esperaDe(r, tx, k) : 2 ** (k + 1) * 1000; if (typeof log === 'function') log(t('⏳ {0}: límite por minuto o servicio ocupado; reintento en {1} s', PROV[pv].n, Math.round(w / 1000)), 'warn'); await sleep(w); } continue;
+    }
     return r;
   }
+  if (ult && ult.status === 429) return ult;   // httpErr lo explica con el mensaje del proveedor
   throw new Error(t('{0} no responde ahora mismo. Inténtalo de nuevo en un momento.', PROV[pv].n));
 }
 async function llm(msgs, {json = false, max = 2800, temp = 0.4} = {}) {
@@ -2491,10 +2526,90 @@ const I18N = {
  }
 };
 
+/* 3.2.0 · textos nuevos (fichas, debates, cifras, revisor ciego, declaración de uso de IA y errores del proveedor) */
+Object.assign(I18N.en, {
+  "Extractor de evidencia: ficha por obra con la frase literal del resumen": "Evidence extractor: one card per work with the verbatim sentence from the abstract",
+  "Detector de debates: posiciones enfrentadas entre obras": "Debate detector: opposing positions between works",
+  "Revisor ciego: respaldo, atribución, datos y debates omitidos": "Blind reviewer: support, attribution, data and omitted debates",
+  "Fichas con frase literal comprobada": "Cards with a verified verbatim sentence",
+  "sobre las obras con resumen; la frase figura en él (comprobado por código)": "out of the works with an abstract; the sentence appears in it (checked by code)",
+  "Cifras sin respaldo en el resumen citado": "Figures not supported by the cited abstract",
+  "números del texto (cantidades, artículos, leyes) que no aparecen en el resumen de la obra que citan": "numbers in the text (quantities, articles, laws) that do not appear in the abstract of the work they cite",
+  "Afirmaciones marcadas sin evidencia": "Claims flagged as lacking evidence",
+  "el redactor dejó una marca en lugar de afirmar sin respaldo": "the writer left a flag instead of making an unsupported claim",
+  "Anexo C · {0}": "Appendix C · {0}",
+  "🗂 Extractor: fichas de {0} obras con resumen ({1} sin resumen se citan por su título)…": "🗂 Extractor: cards from {0} works with an abstract ({1} without one are cited by their title)…",
+  "⚠ Extractor: un lote de fichas falló ({0}); esas obras se citan con su resumen.": "⚠ Extractor: a batch of cards failed ({0}); those works are cited with their abstract.",
+  "✅ Fichas: {0} extraídas · {1} con la frase literal comprobada en el resumen": "✅ Cards: {0} extracted · {1} with the verbatim sentence verified in the abstract",
+  "⚖️ Debates entre obras: {0}": "⚖️ Debates between works: {0}",
+  "⚖️ No se detectaron debates entre obras.": "⚖️ No debates between works were detected.",
+  "Alcance": "Scope",
+  "Alcance (opcional): qué entra y qué no": "Scope (optional): what is in and what is out",
+  "Por ejemplo, solo derecho español desde 1978, sin prensa": "For example, Spanish law since 1978 only, no press",
+  "Fichas de las obras (.csv)": "Cards of the works (.csv)",
+  "Esta revisión no tiene fichas (versión anterior a la 3.2).": "This review has no cards (version earlier than 3.2).",
+  "Cifras sin respaldo en el resumen citado (comprobación por código)": "Figures not supported by the cited abstract (checked by code)",
+  "Números del texto (cantidades, porcentajes, artículos o leyes) que no aparecen en el resumen de ninguna obra citada en la misma frase. Puede ser un error del redactor o un dato de la obra completa: compruébalo en el original.": "Numbers in the text (quantities, percentages, articles or laws) that do not appear in the abstract of any work cited in the same sentence. It may be a writer error or a figure from the full work: check it in the original.",
+  "Citado: {0}": "Cited: {0}",
+  "Todas las cifras del texto figuran en el resumen citado.": "All figures in the text appear in the cited abstract.",
+  "El redactor no dejó ninguna marca de evidencia necesaria.": "The writer left no evidence-needed flags.",
+  "Declaración de uso de IA": "AI use declaration",
+  "Generada a partir de lo que se ejecutó, en el idioma de la revisión. Completa la parte entre corchetes antes de enviarla. También va como anexo en las descargas.": "Generated from what was actually run, in the language of the review. Complete the part in square brackets before submitting it. It is also included as an appendix in the downloads.",
+  "Debates entre obras": "Debates between works",
+  "Detectados al comparar las fichas de las obras. El redactor los recibió para presentarlos como debate, no como consenso.": "Detected by comparing the cards of the works. The writer received them to present as a debate, not as consensus.",
+  "Tu cuenta de {0} no tiene saldo. Mensaje del proveedor: {1}": "Your {0} account has no balance. Provider message: {1}",
+  "Una sola petición supera el límite de tokens por minuto de tu cuenta de {0}. Baja «Obras al contexto del redactor» en Agentes y prompts o usa un modelo con más límite. Mensaje del proveedor: {1}": "A single request exceeds the tokens-per-minute limit of your {0} account. Lower “Works in the writer’s context” in Agents and prompts or use a model with a higher limit. Provider message: {1}",
+  "Has agotado el límite diario de tu cuenta de {0}. Mensaje del proveedor: {1}": "You have used up the daily limit of your {0} account. Provider message: {1}",
+  "{0} sigue limitando las peticiones por minuto tras varios reintentos. Espera un minuto y continúa; si se repite, baja «Obras al contexto del redactor». Mensaje del proveedor: {1}": "{0} is still rate-limiting requests per minute after several retries. Wait a minute and continue; if it happens again, lower “Works in the writer’s context”. Provider message: {1}",
+  "⏳ {0}: límite por minuto o servicio ocupado; reintento en {1} s": "⏳ {0}: per-minute limit or busy service; retrying in {1} s",
+  "Mensaje del proveedor: {0}": "Provider message: {0}",
+  "{0} reconoce tu clave pero no le permite esta operación (permisos de la clave o del proyecto, organización sin verificar o país no admitido). Mensaje del proveedor: {1}": "{0} recognises your key but does not allow this operation (key or project permissions, unverified organisation or unsupported country). Provider message: {1}",
+  "⚠ El explorador falló ({0}): se usa la consulta directa.": "⚠ The explorer failed ({0}): the direct query is used."
+});
+Object.assign(I18N.pt, {
+  "Extractor de evidencia: ficha por obra con la frase literal del resumen": "Extrator de evidência: ficha por obra com a frase literal do resumo",
+  "Detector de debates: posiciones enfrentadas entre obras": "Detetor de debates: posições opostas entre obras",
+  "Revisor ciego: respaldo, atribución, datos y debates omitidos": "Revisor cego: apoio, atribuição, dados e debates omitidos",
+  "Fichas con frase literal comprobada": "Fichas com frase literal verificada",
+  "sobre las obras con resumen; la frase figura en él (comprobado por código)": "sobre as obras com resumo; a frase consta dele (verificado por código)",
+  "Cifras sin respaldo en el resumen citado": "Valores sem apoio no resumo citado",
+  "números del texto (cantidades, artículos, leyes) que no aparecen en el resumen de la obra que citan": "números do texto (quantidades, artigos, leis) que não aparecem no resumo da obra que citam",
+  "Afirmaciones marcadas sin evidencia": "Afirmações marcadas sem evidência",
+  "el redactor dejó una marca en lugar de afirmar sin respaldo": "o redator deixou uma marca em vez de afirmar sem apoio",
+  "Anexo C · {0}": "Anexo C · {0}",
+  "🗂 Extractor: fichas de {0} obras con resumen ({1} sin resumen se citan por su título)…": "🗂 Extrator: fichas de {0} obras com resumo ({1} sem resumo são citadas pelo título)…",
+  "⚠ Extractor: un lote de fichas falló ({0}); esas obras se citan con su resumen.": "⚠ Extrator: um lote de fichas falhou ({0}); essas obras são citadas com o seu resumo.",
+  "✅ Fichas: {0} extraídas · {1} con la frase literal comprobada en el resumen": "✅ Fichas: {0} extraídas · {1} com a frase literal verificada no resumo",
+  "⚖️ Debates entre obras: {0}": "⚖️ Debates entre obras: {0}",
+  "⚖️ No se detectaron debates entre obras.": "⚖️ Não foram detetados debates entre obras.",
+  "Alcance": "Âmbito",
+  "Alcance (opcional): qué entra y qué no": "Âmbito (opcional): o que entra e o que não entra",
+  "Por ejemplo, solo derecho español desde 1978, sin prensa": "Por exemplo, só direito espanhol desde 1978, sem imprensa",
+  "Fichas de las obras (.csv)": "Fichas das obras (.csv)",
+  "Esta revisión no tiene fichas (versión anterior a la 3.2).": "Esta revisão não tem fichas (versão anterior à 3.2).",
+  "Cifras sin respaldo en el resumen citado (comprobación por código)": "Valores sem apoio no resumo citado (verificação por código)",
+  "Números del texto (cantidades, porcentajes, artículos o leyes) que no aparecen en el resumen de ninguna obra citada en la misma frase. Puede ser un error del redactor o un dato de la obra completa: compruébalo en el original.": "Números do texto (quantidades, percentagens, artigos ou leis) que não aparecem no resumo de nenhuma obra citada na mesma frase. Pode ser um erro do redator ou um dado da obra completa: verifique-o no original.",
+  "Citado: {0}": "Citado: {0}",
+  "Todas las cifras del texto figuran en el resumen citado.": "Todos os valores do texto constam do resumo citado.",
+  "El redactor no dejó ninguna marca de evidencia necesaria.": "O redator não deixou nenhuma marca de evidência necessária.",
+  "Declaración de uso de IA": "Declaração de utilização de IA",
+  "Generada a partir de lo que se ejecutó, en el idioma de la revisión. Completa la parte entre corchetes antes de enviarla. También va como anexo en las descargas.": "Gerada a partir do que foi executado, no idioma da revisão. Complete a parte entre parênteses retos antes de a enviar. Também vai como anexo nas transferências.",
+  "Debates entre obras": "Debates entre obras",
+  "Detectados al comparar las fichas de las obras. El redactor los recibió para presentarlos como debate, no como consenso.": "Detetados ao comparar as fichas das obras. O redator recebeu-os para os apresentar como debate, não como consenso.",
+  "Tu cuenta de {0} no tiene saldo. Mensaje del proveedor: {1}": "A sua conta {0} não tem saldo. Mensagem do fornecedor: {1}",
+  "Una sola petición supera el límite de tokens por minuto de tu cuenta de {0}. Baja «Obras al contexto del redactor» en Agentes y prompts o usa un modelo con más límite. Mensaje del proveedor: {1}": "Um único pedido excede o limite de tokens por minuto da sua conta {0}. Baixe «Obras no contexto do redator» em Agentes e prompts ou use um modelo com mais limite. Mensagem do fornecedor: {1}",
+  "Has agotado el límite diario de tu cuenta de {0}. Mensaje del proveedor: {1}": "Esgotou o limite diário da sua conta {0}. Mensagem do fornecedor: {1}",
+  "{0} sigue limitando las peticiones por minuto tras varios reintentos. Espera un minuto y continúa; si se repite, baja «Obras al contexto del redactor». Mensaje del proveedor: {1}": "{0} continua a limitar os pedidos por minuto após várias tentativas. Aguarde um minuto e continue; se se repetir, baixe «Obras no contexto do redator». Mensagem do fornecedor: {1}",
+  "⏳ {0}: límite por minuto o servicio ocupado; reintento en {1} s": "⏳ {0}: limite por minuto ou serviço ocupado; nova tentativa em {1} s",
+  "Mensaje del proveedor: {0}": "Mensagem do fornecedor: {0}",
+  "{0} reconoce tu clave pero no le permite esta operación (permisos de la clave o del proyecto, organización sin verificar o país no admitido). Mensaje del proveedor: {1}": "{0} reconhece a sua chave mas não permite esta operação (permissões da chave ou do projeto, organização não verificada ou país não suportado). Mensagem do fornecedor: {1}",
+  "⚠ El explorador falló ({0}): se usa la consulta directa.": "⚠ O explorador falhou ({0}): usa-se a consulta direta."
+});
+
 /* ══ Datos de Humanitas: disciplinas, tipos de trabajo, agentes, prompts, presets, estructuras y ejemplo sin clave ══
    Los prompts se escriben una vez, en español (no se traducen). El idioma de la REVISIÓN (cfg.lang: Spanish, English…)
    es independiente del idioma de la interfaz y se pasa a cada agente como parámetro. */
-const APP_VERSION = '3.1.1';
+const APP_VERSION = '3.2.0';
 const KEY_PREFIX = 'humanitas_';
 const IDIOMAS_SALIDA = [['Spanish', 'Español'], ['English', 'English'], ['Portuguese', 'Português'], ['French', 'Français'], ['German', 'Deutsch']];
 const SALIDA_DE_UI = {es: 'Spanish', en: 'English', pt: 'Portuguese'};
@@ -2526,6 +2641,8 @@ const DISC = (c = S.cfg) => DISCIPLINAS[c.disc] || DISCIPLINAS.social;
    nunca se llamaban.) fase 1-5 = fases del pipeline; 0 = auxiliares */
 const AGENTS = [
   {id: 'scout', fase: 1, role: 'Explorador: consultas y preguntas propias del tipo de trabajo', def: 1000},
+  {id: 'extractor', fase: 1, role: 'Extractor de evidencia: ficha por obra con la frase literal del resumen', def: 3000},
+  {id: 'contra', fase: 1, role: 'Detector de debates: posiciones enfrentadas entre obras', def: 1500},
   {id: 'signal', fase: 1, role: 'Localizador de citas: prioriza obras y las agrupa por temas', def: 3000},
   {id: 'scribe', fase: 1, role: 'Revisor base: estado de la cuestión de partida', def: 7500},
   {id: 'data_analyst', fase: 1, role: 'Analista de tendencias: bibliometría y evolución intelectual', def: 2000},
@@ -2535,7 +2652,7 @@ const AGENTS = [
   {id: 'thread', fase: 3, role: 'Revisor de coherencia: continuidad argumentativa', def: 800},
   {id: 'narrator', fase: 3, role: 'Pulido de estilo: registro académico de la disciplina', def: 3000},
   {id: 'skeptic', fase: 4, role: 'Escéptico: afirmaciones sin cita y anacronismos', def: 1200},
-  {id: 'verifier', fase: 4, role: 'Verificador: encaje entre cita y referencia', def: 1200},
+  {id: 'verifier', fase: 4, role: 'Revisor ciego: respaldo, atribución, datos y debates omitidos', def: 1500},
   {id: 'referee', fase: 4, role: 'Revisor externo: juicio no calibrado (1–5)', def: 1000},
   {id: 'polish', fase: 5, role: 'Editor final: gramática y terminología disciplinar', def: 3000},
   {id: 'enhancer', fase: 5, role: 'Editor de publicación: resumen, palabras clave y aportaciones', def: 2000},
@@ -2552,6 +2669,28 @@ Devuelve un JSON con:
 - search_terms: {{maxQ}} consultas académicas específicas (con la terminología disciplinar pertinente; si el tema lo requiere, alguna en inglés y otra en la lengua del objeto de estudio)
 - key_areas: 3-5 áreas temáticas
 Solo el JSON.`,
+
+  extractor: `Extrae una ficha de cada obra a partir SOLO de su resumen. Ámbito: {{ambito}}.
+
+OBRAS:
+{{papers}}
+
+Devuelve solo un JSON: {"fichas": [{"n": índice, "enfoque": "enfoque o método (teórico, doctrinal, empírico cuantitativo, empírico cualitativo, histórico, hermenéutico, comparado, análisis jurisprudencial, análisis del discurso…) o null", "fuentes": "qué analiza la obra (archivos, sentencias, normas, corpus textual, entrevistas, encuesta con su tamaño…) tal como figura en el resumen, o null", "tesis": "tesis, argumento o hallazgo principal en una frase, en {{lang}}", "frase": "frase copiada LITERALMENTE del resumen que respalda la tesis", "tipo": "propia" o "expuesta"}]}
+Reglas:
+- "frase" es una copia exacta, carácter por carácter, de una frase del resumen, en su idioma original. No la traduzcas, no la acortes, no uses puntos suspensivos.
+- "tipo" = "propia" si es la tesis o el hallazgo de la autoría de la obra; "expuesta" si el resumen solo presenta, resume o critica la posición de otros autores, escuelas o tribunales.
+- No inventes enfoques, fuentes, fechas ni cifras: si el resumen no lo dice, null.
+- Una ficha por cada obra listada.`,
+
+  contra: `Compara estas fichas de obras sobre "{{topic}}" ({{ambito}}) y señala los debates reales entre ellas: interpretaciones opuestas, posiciones doctrinales o escuelas enfrentadas, resultados contradictorios, lecturas incompatibles de una misma fuente, norma o periodo.
+
+FICHAS:
+{{fichas}}
+
+Formato, una línea por debate:
+DEBATE: [a] frente a [b] — en qué discrepan y de dónde puede venir la discrepancia (escuela, periodo, ordenamiento, fuentes, método), sin inventar datos.
+Usa solo los índices de las fichas. No señales diferencias de tema: solo desacuerdos sobre la misma cuestión.
+Si no hay ninguno, responde exactamente: NINGUNO`,
 
   signal: `Analiza las {{count}} obras del corpus numerado.
 
@@ -2649,17 +2788,21 @@ Lista 1) afirmaciones fuertes sin cita [n] 2) generalizaciones excesivas 3) inte
 Formato: una línea por incidencia, citando el fragmento entre comillas.
 Si no hay ninguna, responde exactamente: NINGUNA`,
 
-  verifier: `Comprueba que cada cita [n] del texto encaja con el contenido de la obra n.
+  verifier: `Eres un revisor independiente de {{ambito}}. No sabes cómo se redactó este texto: solo tienes el texto y las fichas de las obras que cita, con la frase literal de su resumen.
 
 TEXTO:
 {{text}}
 
-CORPUS:
+FICHAS DE LAS OBRAS CITADAS:
 {{refs}}
 
-Señala únicamente los casos en que la afirmación citada NO se corresponde con la obra referenciada
-(por tema, periodo, autor, enfoque o año). Una línea por incidencia.
-Si todas encajan, responde exactamente: OK`,
+Revisa párrafo a párrafo y señala solo problemas concretos:
+1. RESPALDO: la ficha citada no respalda lo que afirma la frase (tema, periodo, enfoque o tesis).
+2. ATRIBUCIÓN: se atribuye a la autoría una posición que la obra solo expone o critica (ficha de tipo «expuesta»).
+3. DATOS: una fecha, cifra, norma, artículo o sentencia del texto no figura en la ficha.
+4. CONSENSO: se presenta como asentado lo que otra ficha discute, o como causa lo que un estudio solo asocia.
+Formato: TIPO — "fragmento" — [n] — explicación breve. Una línea por incidencia.
+Si no hay ninguna, responde exactamente: OK`,
 
   referee: `Revisión por pares de este texto, de un trabajo del tipo "{{tipo}}":
 
@@ -2696,8 +2839,12 @@ Total de obras: {{count}}
 Recuentos reales de la ejecución (JSON, úsalos literalmente, no inventes cifras):
 {{flow}}
 
-Redacta los criterios de inclusión y exclusión, el procedimiento de selección y el tratamiento de monografías y capítulos,
-en ~250 palabras, coherentes con los recuentos anteriores. No repitas el diagrama de flujo.`,
+Procedimiento aplicado realmente (no añadas nada que no figure aquí):
+{{procedure}}
+
+Redacta en ~250 palabras la metodología describiendo SOLO estos pasos, coherente con los recuentos anteriores.
+No inventes criterios de inclusión, revisión por pares humanos, lectura de textos completos, archivos consultados, evaluación de la calidad ni procedimientos que no figuren arriba.
+Si no hay alcance declarado, di que no se fijaron criterios de inclusión previos más allá del tema, la disciplina y el periodo. No repitas el diagrama de flujo.`,
 
   results_synthesizer: `Sintetiza este texto:
 
@@ -2785,35 +2932,39 @@ const EJ = {
       'Introducción': 'La memoria del pasado reciente se ha convertido en un objeto central de la historiografía [1, 3]. El giro se produjo cuando el testimonio oral se aceptó como fuente, con todas sus cautelas metodológicas [2], y cuando los estudios sobre lugares de memoria mostraron su dimensión espacial [5].',
       'Principales corrientes y debates': 'Una primera corriente distingue con nitidez entre historia y memoria y advierte del riesgo de confundirlas [3]. Otra subraya que las políticas públicas condicionan qué se recuerda y cómo [4, 14], mientras que la doctrina jurídica reciente vincula la memoria con la reparación simbólica de las víctimas [6]. Algunos autores sostienen que la memoria es siempre plural [Prueba, 2020].',
       'Recepción e influencia': 'La novela contemporánea ha reelaborado estos debates y ha llegado a un público más amplio que la historiografía académica [7]. La transmisión entre generaciones añade un matiz: lo que se recuerda cambia con quien lo cuenta [8, 2].',
-      'Perspectivas actuales y líneas abiertas': 'Faltan estudios comparados que integren la mirada historiográfica, la jurídica y la literaria [1, 4, 6]. También es escasa la atención a los soportes urbanos de la memoria fuera de las grandes ciudades [5].'
+      'Perspectivas actuales y líneas abiertas': 'Faltan estudios comparados que integren la mirada historiográfica, la jurídica y la literaria [1, 4, 6]; el único análisis comparado abarca 35 países [4]. Tampoco hay trabajos sobre la memoria digital [EVIDENCIA NECESARIA: obras sobre memoria en redes y archivos digitales]. También es escasa la atención a los soportes urbanos de la memoria fuera de las grandes ciudades [5].'
     },
     abstract: 'Este estado de la cuestión de demostración resume cómo la memoria del pasado reciente ha pasado a ser objeto de la historiografía, del derecho y de la literatura. Todas las obras citadas son ficticias.',
     kw: 'memoria; historiografía; testimonio oral; políticas de memoria; reparación', synth: '- La historiografía distingue hoy entre historia y memoria.\n- El testimonio oral es fuente legítima con cautelas metodológicas.\n- Las políticas públicas condicionan lo que se recuerda.',
     gaps: 'GAP [1]: Estudios comparados interdisciplinares\nEstado: Sin resolver\nEvidencia: Los trabajos existentes abordan la historiografía, el derecho y la literatura por separado [1, 6, 7].\nAportación sugerida: Estudio comparado de varios países con fuentes de las tres disciplinas\n\nGAP [2]: La memoria fuera de las grandes ciudades\nEstado: Parcialmente abordada\nEvidencia: Los estudios sobre lugares de memoria se centran en capitales [5].\nAportación sugerida: Trabajo de campo en municipios pequeños',
-    audit: {claims: [{section: 'Principales corrientes y debates', text: '«la memoria es siempre plural» — generalización sin una obra del corpus que la respalde.'}], cites: []}},
+    contra: 'DEBATE: [3] frente a [4] — [3] separa historia y memoria como saberes distintos, mientras [4] trata la memoria como resultado de políticas públicas; la diferencia viene de la disciplina (historiografía frente a ciencia política).',
+    audit: {claims: [{section: 'Principales corrientes y debates', text: '«la memoria es siempre plural» — generalización sin una obra del corpus que la respalde.'}], cites: [{section: 'Perspectivas actuales y líneas abiertas', text: 'DATOS — «abarca 35 países» — [4] — la ficha habla de cinco países.'}]}},
   en: {topic: 'Example: the memory of the recent past as a historiographical object (fictitious data)',
     secs: {
       'Introduction': 'The memory of the recent past has become a central object of historiography [1, 3]. The turn came when oral testimony was accepted as a source, with all its methodological caveats [2], and when studies of sites of memory showed its spatial dimension [5].',
       'Main Currents and Debates': 'A first current draws a sharp line between history and memory and warns against confusing them [3]. Another stresses that public policies shape what is remembered and how [4, 14], while recent legal doctrine links memory with the symbolic reparation of victims [6]. Some authors argue that memory is always plural [Prueba, 2020].',
       'Reception and Influence': 'The contemporary novel has reworked these debates and has reached a wider audience than academic historiography [7]. Transmission across generations adds a nuance: what is remembered changes with who tells it [8, 2].',
-      'Current Perspectives and Open Lines': 'Comparative studies combining the historiographical, legal and literary perspectives are missing [1, 4, 6]. Urban supports of memory outside the large cities also receive little attention [5].'
+      'Current Perspectives and Open Lines': 'Comparative studies combining the historiographical, legal and literary perspectives are missing [1, 4, 6]; the only comparative analysis covers 35 countries [4]. There is no work on digital memory either [EVIDENCE NEEDED: works on memory in social networks and digital archives]. Urban supports of memory outside the large cities also receive little attention [5].'
     },
     abstract: 'This demonstration state of the question summarises how the memory of the recent past has become an object of historiography, law and literature. All the works cited are fictitious.',
     kw: 'memory; historiography; oral testimony; memory policies; reparation', synth: '- Historiography now distinguishes between history and memory.\n- Oral testimony is a legitimate source with methodological caveats.\n- Public policies shape what is remembered.',
     gaps: 'GAP [1]: Interdisciplinary comparative studies\nStatus: Unresolved\nEvidence: Existing works address historiography, law and literature separately [1, 6, 7].\nSuggested contribution: Comparative study of several countries with sources from the three disciplines\n\nGAP [2]: Memory outside the large cities\nStatus: Partially addressed\nEvidence: Studies of sites of memory focus on capitals [5].\nSuggested contribution: Fieldwork in small towns',
-    audit: {claims: [{section: 'Main Currents and Debates', text: '“memory is always plural” — generalisation without a work in the corpus to support it.'}], cites: []}},
+    contra: 'DEBATE: [3] versus [4] — [3] separates history and memory as distinct forms of knowledge, while [4] treats memory as the outcome of public policies; the difference comes from the discipline (historiography versus political science).',
+    audit: {claims: [{section: 'Main Currents and Debates', text: '“memory is always plural” — generalisation without a work in the corpus to support it.'}], cites: [{section: 'Current Perspectives and Open Lines', text: 'DATA — “covers 35 countries” — [4] — the card speaks of five countries.'}]}},
   pt: {topic: 'Exemplo: a memória do passado recente como objeto historiográfico (dados fictícios)',
     secs: {
       'Introdução': 'A memória do passado recente tornou-se um objeto central da historiografia [1, 3]. A viragem deu-se quando o testemunho oral foi aceite como fonte, com todas as suas cautelas metodológicas [2], e quando os estudos sobre lugares de memória mostraram a sua dimensão espacial [5].',
       'Principais correntes e debates': 'Uma primeira corrente distingue com nitidez entre história e memória e alerta para o risco de as confundir [3]. Outra sublinha que as políticas públicas condicionam o que se recorda e como [4, 14], enquanto a doutrina jurídica recente liga a memória à reparação simbólica das vítimas [6]. Alguns autores defendem que a memória é sempre plural [Prueba, 2020].',
       'Receção e influência': 'O romance contemporâneo reelaborou estes debates e chegou a um público mais vasto do que a historiografia académica [7]. A transmissão entre gerações acrescenta um matiz: o que se recorda muda com quem o conta [8, 2].',
-      'Perspetivas atuais e linhas em aberto': 'Faltam estudos comparados que integrem o olhar historiográfico, o jurídico e o literário [1, 4, 6]. Também é escassa a atenção aos suportes urbanos da memória fora das grandes cidades [5].'
+      'Perspetivas atuais e linhas em aberto': 'Faltam estudos comparados que integrem o olhar historiográfico, o jurídico e o literário [1, 4, 6]; a única análise comparada abrange 35 países [4]. Também não há trabalhos sobre a memória digital [EVIDÊNCIA NECESSÁRIA: obras sobre memória nas redes e em arquivos digitais]. Também é escassa a atenção aos suportes urbanos da memória fora das grandes cidades [5].'
     },
     abstract: 'Este estado da questão de demonstração resume como a memória do passado recente passou a ser objeto da historiografia, do direito e da literatura. Todas as obras citadas são fictícias.',
     kw: 'memória; historiografia; testemunho oral; políticas de memória; reparação', synth: '- A historiografia distingue hoje entre história e memória.\n- O testemunho oral é fonte legítima com cautelas metodológicas.\n- As políticas públicas condicionam o que se recorda.',
     gaps: 'GAP [1]: Estudos comparados interdisciplinares\nEstado: Sem resolução\nEvidência: Os trabalhos existentes abordam a historiografia, o direito e a literatura em separado [1, 6, 7].\nContributo sugerido: Estudo comparado de vários países com fontes das três disciplinas\n\nGAP [2]: A memória fora das grandes cidades\nEstado: Parcialmente abordada\nEvidência: Os estudos sobre lugares de memória centram-se nas capitais [5].\nContributo sugerido: Trabalho de campo em municípios pequenos',
-    audit: {claims: [{section: 'Principais correntes e debates', text: '«a memória é sempre plural» — generalização sem uma obra do corpus que a sustente.'}], cites: []}}
+    contra: 'DEBATE: [3] face a [4] — [3] separa história e memória como saberes distintos, enquanto [4] trata a memória como resultado de políticas públicas; a diferença vem da disciplina (historiografia face a ciência política).',
+    audit: {claims: [{section: 'Principais correntes e debates', text: '«a memória é sempre plural» — generalização sem uma obra do corpus que a sustente.'}], cites: [{section: 'Perspetivas atuais e linhas em aberto', text: 'DADOS — «abrange 35 países» — [4] — a ficha fala de cinco países.'}]}}
 };
+const ejFichas = () => EJ_CORPUS.map((p, i) => fichaDe({enfoque: ['historiográfico', 'metodológico', 'teórico', 'comparado', 'histórico-espacial', 'doctrinal', 'crítico literario', 'cualitativo'][i], fuentes: [null, 'testimonios orales', null, 'políticas de cinco países', 'monumentos y callejero', 'doctrina reciente', 'novelas contemporáneas', 'entrevistas a tres generaciones'][i], tesis: p.abstract, frase: i === 4 ? 'Los monumentos son el único soporte fiable de la memoria pública.' : p.abstract, tipo: i === 2 ? 'expuesta' : 'propia'}, p));
 const EJ_FLOW = {perSource: ['Demo: 29'], queries: ['(demo) memoria historiografía pasado reciente'], identified: 29, duplicates: 5, unique: 24, excludedYear: 0, excludedRetracted: 0, eligible: 24, inContext: 8, nSources: 1, sources: 'Demo', soft: true};
 
 
@@ -3088,7 +3239,7 @@ const md1 = s => esc(s).replace(/\*([^*]+)\*/g, '<em>$1</em>');
 const estadoInicial = () => {
   const y = new Date().getFullYear(), P = PRESETS.std;
   return {
-    cfg: {topic: '', kw: '', lang: 'Spanish', langAuto: true, disc: 'social', tipo: DISCIPLINAS.social.tipos[0], cite: 'Chicago', mode: 'std', wc: P.wc, yfrom: y - 29, yto: y, soft: true, instr: '',
+    cfg: {topic: '', kw: '', scope: '', lang: 'Spanish', langAuto: true, disc: 'social', tipo: DISCIPLINAS.social.tipos[0], cite: 'Chicago', mode: 'std', wc: P.wc, yfrom: y - 29, yto: y, soft: true, instr: '',
       srcs: {...P.srcs}, lim: Object.fromEntries(FUENTES.map(f => [f.id, f.lim])),
       opt: {gaps: P.gaps, biblio: P.biblio, thread: P.thread, enhancer: P.enhancer, prisma: P.prisma, synth: P.synth, audit: P.audit, retract: P.retract, narrator: P.narrator, fast: P.fast},
       sort: 'relevance', conc: 4, pmEnglish: true, temp: 0.7, maxQ: 4, topP: P.topP, cfgV: 2, tokens: {}, price: {in: '', out: ''}},
@@ -3126,7 +3277,7 @@ function pintaCoste() {
 function estima(c = S.cfg) {   // estimación a priori (orientativa): tokens y minutos
   const o = c.opt, pal = c.wc, nSrc = Object.values(c.srcs).filter(Boolean).length;
   const extras = ['gaps', 'biblio', 'thread', 'enhancer', 'prisma', 'synth', 'audit', 'narrator'].filter(k => o[k]).length;
-  const tokens = 35000 + Math.floor(pal * 1.8) + extras * 2000 + (o.fast ? 0 : 15000) + (o.narrator ? Math.floor(pal * 1.6) : 0) + (o.audit && !o.fast ? Math.floor(pal * 0.9) : 0);
+  const tokens = 35000 + Math.ceil((c.topP || 50) / 10) * 3500 + 2500 + Math.floor(pal * 1.8) + extras * 2000 + (o.fast ? 0 : 15000) + (o.narrator ? Math.floor(pal * 1.6) : 0) + (o.audit && !o.fast ? Math.floor(pal * 0.9) : 0);
   const min = o.fast ? Math.round(3 + nSrc * 0.5 + pal / 2000) : Math.round(8 + nSrc * 0.8 + pal / 1200 + extras * 0.5);
   return {tokens, min, nSrc, extras, cost: costeDe(tokens / 2, tokens / 2)};
 }
@@ -3150,7 +3301,7 @@ async function ag(id, msgs, {json = false, temp = S.cfg.temp, max} = {}) {
 
 /* ── citas ancladas al corpus ── */
 const CITE_RE = /\[(\d+(?:\s*[,;–-]\s*\d+)*)\]/g;
-const AUTORANIO_RE = /\[[A-ZÁÉÍÓÚÑ][^\]\d]{2,40},?\s*(19|20)\d{2}[a-z]?\]/g;
+const AUTORANIO_RE = /\[(?!(?:EVIDENCIA|EVIDENCE|EVIDÊNCIA|PREUVE|EVIDENZ)\b)[A-ZÁÉÍÓÚÑ][^\]\d]{2,40},?\s*(19|20)\d{2}[a-z]?\]/g;
 function partesCita(inner) {
   const ids = [];
   inner.split(/[,;]/).forEach(part => { const rng = part.split(/[–-]/).map(x => parseInt(x.trim())).filter(x => !isNaN(x)); if (rng.length === 2 && rng[1] > rng[0] && rng[1] - rng[0] < 60) { for (let k = rng[0]; k <= rng[1]; k++) ids.push(k); } else if (rng.length) ids.push(rng[0]); });
@@ -3168,6 +3319,104 @@ function citationList(papers) {
     return `[${i + 1}] ${p.title}\n    Autoría: ${a || 'Desconocida'} | Año: ${p.year || '?'} | ${tipo} | ${p.itemType === 'book' ? 'Editorial: ' + (p.publisher || p.journal || '?') : 'En: ' + (p.journal || p.publisher || '?')} | Citas: ${p.citations || 0}${p.retracted ? ' | ⚠ RETRACTADO' : ''}\n    DOI: ${p.doi || 'N/D'} | Fuente: ${(p.sources || [p.source]).join('/')}\n    Resumen: ${(p.abstract || '(no disponible)').slice(0, 600)}`;
   }).join('\n\n');
 }
+
+/* ══ 3.2 · Evidencia anclada a los resúmenes ══
+   Fichas: la IA extrae enfoque, fuentes analizadas, tesis y una frase literal del resumen, y separa la tesis propia de la
+   posición ajena que la obra solo expone; el CÓDIGO comprueba que la frase está en el resumen. El redactor escribe desde las
+   fichas; el código comprueba además que las cifras y números (también artículos o leyes) atribuidos a [n] aparecen en el resumen de n. */
+const MARCA_EV = {Spanish: 'EVIDENCIA NECESARIA', English: 'EVIDENCE NEEDED', Portuguese: 'EVIDÊNCIA NECESSÁRIA', French: 'PREUVE NÉCESSAIRE', German: 'EVIDENZ ERFORDERLICH'};
+const marcaEv = lang => MARCA_EV[lang] || MARCA_EV.English;
+const MARCA_RE = /\[(?:EVIDENCIA NECESARIA|EVIDENCE NEEDED|EVIDÊNCIA NECESSÁRIA|PREUVE NÉCESSAIRE|EVIDENZ ERFORDERLICH)\s*:?\s*([^\]]*)\]/gi;
+const conResumen = p => !!(p && p.abstract && p.abstract.length > 80);
+const normTxt = s => String(s || '').normalize('NFKC').toLowerCase().replace(/[‘’´`]/g, "'").replace(/[“”«»]/g, '"').replace(/[‐-―−]/g, '-').replace(/\s+/g, ' ').trim();
+function fraseEnResumen(frase, abs) {
+  const f = normTxt(frase).replace(/^["'\s]+|["'\s.]+$/g, '');
+  return f.length >= 20 && !/…|\.\.\./.test(f) && normTxt(abs).includes(f);
+}
+function fichaDe(o, p) {   // normaliza lo que devuelve el modelo y comprueba la frase por código
+  const s = v => (v == null || /^(null|n\/?d|ninguno|ninguna|none|—|-)$/i.test(String(v).trim()) ? '' : String(v).trim());
+  const frase = s(o.frase), ok = conResumen(p) && fraseEnResumen(frase, p.abstract);
+  return {diseno: s(o.enfoque ?? o.diseno).slice(0, 80), muestra: s(o.fuentes ?? o.muestra).slice(0, 80), hallazgo: s(o.tesis ?? o.hallazgo).slice(0, 400), frase: frase.slice(0, 600), tipo: /expuest|contex/i.test(o.tipo || '') ? 'contexto' : 'resultado', ok};
+}
+function fichaLinea(p, n, f) {
+  let o = citationList([p]).replace(/^\[1\]/, `[${n}]`).split('\n').filter(l => !/^\s*(Resumen|Abstract):/.test(l)).join('\n');
+  if (f && f.hallazgo) {
+    o += `\n    Enfoque: ${f.diseno || 'no consta'} | Fuentes analizadas: ${f.muestra || 'no consta'} | Tipo: ${f.tipo === 'contexto' ? 'posición ajena que la obra expone o discute (no es tesis de su autoría)' : 'tesis propia de la autoría'}\n    Tesis: ${f.hallazgo}`;
+    o += f.ok ? `\n    Frase literal del resumen: "${f.frase}"` : `\n    Resumen: ${(p.abstract || '').slice(0, 600)}`;
+  } else o += `\n    Resumen: ${(p.abstract || '(no disponible: cítala solo por lo que indica su título)').slice(0, 600)}`;
+  return o;
+}
+const listaEvidencia = (corpus, fichas) => corpus.map((p, i) => fichaLinea(p, i + 1, (fichas || [])[i])).join('\n\n');
+/* reglas que se añaden al prompt del redactor (fuera de la plantilla, para que valgan también con prompts propios) */
+function reglasEvidencia(lang, contra) {
+  return `\n\nEVIDENCIA: cada [n] del corpus viene con su ficha (enfoque, fuentes analizadas, tipo, tesis y, si se comprobó, la frase literal de su resumen).
+- Apoya cada afirmación en la tesis de la ficha citada; no afirmes más de lo que dice.
+- Si la ficha es de tipo «posición ajena», no atribuyas esa posición a la autoría de la obra: preséntala como la posición que la obra expone o critica.
+- No presentes como asentada una interpretación discutida, ni como causa lo que un estudio empírico solo asocia.
+- No escribas fechas, cifras, normas, artículos de ley ni sentencias que no figuren en la ficha o el resumen de la obra citada.
+- Si la sección necesita una afirmación que ninguna ficha respalda, no la escribas: deja en su lugar [${marcaEv(lang)}: qué evidencia falta, en menos de 15 palabras].` +
+    (contra ? `\n\nDEBATES DETECTADOS ENTRE OBRAS (si tocan esta sección, preséntalos como debate abierto, con ambas posiciones citadas, no como consenso):\n${contra}` : '');
+}
+function filtraContra(txt, N) {   // solo las líneas con al menos dos índices válidos y distintos
+  if (!txt || /^\s*(ninguno|ninguna|none|nenhum|nenhuma|aucun|keine)\.?\s*$/i.test(txt)) return '';
+  return String(txt).split('\n').map(l => l.trim()).filter(l => new Set(extractCites(l).filter(n => n >= 1 && n <= N)).size >= 2).join('\n');
+}
+const variantesNum = tok => { const v = new Set(); [tok.replace(/,/g, '.'), tok.replace(/[.,\s]/g, ''), tok.replace(/[.\s]/g, '').replace(',', '.'), tok.replace(/[,\s]/g, '')].forEach(x => { const f = parseFloat(x); if (!isNaN(f)) v.add(f); }); return v; };
+const NUM_RE = /(^|[^\w.,-])(\d{1,3}(?:[.,\s]\d{3})+(?:[.,]\d+)?|\d+(?:[.,]\d+)?)(?![\w])(\s*(?:%|‰|por ciento|percent|por cento))?/g;
+function numerosDe(texto, todos = false) {
+  const out = []; let m; NUM_RE.lastIndex = 0;
+  while ((m = NUM_RE.exec(texto)) !== null) {
+    const tok = m[2].trim(), pctg = !!m[3], decim = /^\d+[.,]\d{1,2}$/.test(tok), entero = parseFloat(tok.replace(/[.,\s]/g, '')), anio = /^(1[5-9]|20)\d{2}$/.test(tok);
+    if (todos || pctg || (decim && !anio) || (!anio && entero >= 20)) out.push(tok);
+  }
+  return out;
+}
+function cifrasSinRespaldo(secs, corpus) {
+  const res = [], cache = {};
+  const nums = n => cache[n] || (cache[n] = (() => { const s = new Set(); numerosDe(corpus[n - 1]?.abstract || '', true).forEach(tk => variantesNum(tk).forEach(x => s.add(x))); return s; })());
+  Object.entries(secs).forEach(([sec, tx]) => {
+    String(tx).split(/(?<=[.!?])\s+/).forEach(fr => {
+      const ids = Array.from(new Set(extractCites(fr))).filter(n => n >= 1 && n <= corpus.length && conResumen(corpus[n - 1])); if (!ids.length) return;
+      numerosDe(fr.replace(CITE_RE, ' ').replace(MARCA_RE, ' ')).forEach(tok => { const v = variantesNum(tok); if (!ids.some(n => [...v].some(x => nums(n).has(x)))) res.push({section: sec, num: tok, frag: fr.trim().slice(0, 220), refs: ids}); });
+    });
+  });
+  return res;
+}
+const huecosEvidencia = secs => { const o = []; Object.entries(secs).forEach(([sec, tx]) => { let m; MARCA_RE.lastIndex = 0; while ((m = MARCA_RE.exec(tx)) !== null) o.push({section: sec, text: m[1].trim()}); }); return o; };
+function procedimientoReal(f, fichas, scope, corpus) {
+  const nF = (fichas || []).filter(x => x && x.hallazgo).length, nOk = (fichas || []).filter(x => x && x.ok).length, sinRes = (corpus || []).filter(p => !conResumen(p)).length;
+  return [`- Bases consultadas: ${f.sources || 'ninguna (solo bibliografía aportada por la persona usuaria)'}; ${f.queries.length} consultas generadas por un modelo de lenguaje a partir del tema y la terminología de la disciplina; periodo ${f.period}${f.soft ? ' en modo flexible (orienta la búsqueda pero no excluye obras anteriores)' : ' en modo estricto (se conservan monografías, capítulos y obras sin año)'}.`,
+    `- Alcance declarado antes de la búsqueda: ${scope || 'ninguno (solo el tema, la disciplina y el periodo)'}.`,
+    `- Deduplicación automática por DOI y, si no hay DOI, por similitud de título con año compatible.`,
+    `- Exclusión automática de las obras marcadas como retractadas en OpenAlex.`,
+    `- Ordenación por un índice que pesa menos el recuento de citas y suma la condición de monografía o capítulo; las ${f.inContext} primeras forman el corpus citable.`,
+    `- La persona usuaria vio la lista de obras recuperadas y decidió continuar; no hubo cribado manual obra a obra.`,
+    `- Un modelo de lenguaje extrajo una ficha (enfoque, fuentes analizadas, tesis y una frase literal) de ${nF} resúmenes; en ${nOk} el código comprobó que la frase figura literalmente en el resumen. ${sinRes} obras del corpus no tenían resumen (sobre todo monografías) y solo se citaron por su título.`,
+    `- Solo se usaron títulos y resúmenes: no se leyeron textos completos ni fuentes primarias, ni se consultaron bases oficiales de legislación o jurisprudencia. No hubo evaluación formal de la calidad.`,
+    `- Las citas se validaron por código contra el corpus numerado y las cifras y números atribuidos a cada cita se contrastaron por código con su resumen.`].join('\n');
+}
+const DECL_COD = {
+  Spanish: {s: f => `la búsqueda en ${f}`, d: 'la deduplicación', r: 'la exclusión de obras retractadas', v: 'la validación de las citas y su conversión al estilo bibliográfico', c: 'la comprobación de que las frases de las fichas y las cifras citadas figuran en los resúmenes'},
+  English: {s: f => `the search in ${f}`, d: 'de-duplication', r: 'exclusion of retracted works', v: 'validation of citations and their conversion to the citation style', c: 'the check that evidence-card sentences and cited figures appear in the abstracts'},
+  Portuguese: {s: f => `a pesquisa em ${f}`, d: 'a deduplicação', r: 'a exclusão de obras retratadas', v: 'a validação das citações e a sua conversão ao estilo bibliográfico', c: 'a verificação de que as frases das fichas e os valores citados constam dos resumos'}
+};
+const DECL = {
+  Spanish: {t: 'Declaración de uso de inteligencia artificial', a: 'generar las consultas de búsqueda', b: 'extraer fichas de las obras a partir de sus resúmenes', c: 'detectar debates entre obras', d: 'redactar el borrador', e: 'revisarlo automáticamente (afirmaciones sin respaldo, atribución, datos y debates omitidos)', f: 'pulir el estilo', g: 'generar el resumen, las palabras clave y la síntesis',
+    txt: x => `En la preparación de este trabajo se utilizó Humanitas v${x.v} (Borrás Rocher, 2026; https://doi.org/${x.doi}) con el modelo ${x.model}${x.prov ? ' (' + x.prov + ')' : ''} el ${x.fecha}. La IA se usó para ${x.tareas}. Por código, sin intervención del modelo, se realizaron ${x.codigo}. La IA trabajó solo con títulos y resúmenes, no con el texto completo de las obras ni con fuentes primarias. ${x.edit ? 'Las secciones «' + x.edit + '» fueron editadas o reescritas después por la persona autora.' : 'El texto generado no se editó dentro de la aplicación.'} La persona autora revisó [completar: qué se verificó a mano, por ejemplo cada cita frente a la obra original] y asume la responsabilidad del contenido. Consumo registrado: ${x.calls} llamadas al modelo y ${x.tokens} tokens.`},
+  English: {t: 'Declaration of the use of artificial intelligence', a: 'generate the search queries', b: 'extract cards of the works from their abstracts', c: 'detect debates between works', d: 'draft the text', e: 'review it automatically (unsupported claims, attribution, data and omitted debates)', f: 'polish the style', g: 'generate the abstract, keywords and synthesis',
+    txt: x => `This work was prepared with Humanitas v${x.v} (Borrás Rocher, 2026; https://doi.org/${x.doi}) using the model ${x.model}${x.prov ? ' (' + x.prov + ')' : ''} on ${x.fecha}. AI was used to ${x.tareas}. The following were done by code, without the model: ${x.codigo}. The AI worked only with titles and abstracts, not with the full text of the works or with primary sources. ${x.edit ? 'The sections “' + x.edit + '” were later edited or rewritten by the author.' : 'The generated text was not edited within the application.'} The author reviewed [complete: what was checked by hand, e.g. each citation against the original work] and takes responsibility for the content. Recorded usage: ${x.calls} model calls and ${x.tokens} tokens.`},
+  Portuguese: {t: 'Declaração de utilização de inteligência artificial', a: 'gerar as consultas de pesquisa', b: 'extrair fichas das obras a partir dos seus resumos', c: 'detetar debates entre obras', d: 'redigir o rascunho', e: 'revê-lo automaticamente (afirmações sem apoio, atribuição, dados e debates omitidos)', f: 'polir o estilo', g: 'gerar o resumo, as palavras-chave e a síntese',
+    txt: x => `Na preparação deste trabalho utilizou-se o Humanitas v${x.v} (Borrás Rocher, 2026; https://doi.org/${x.doi}) com o modelo ${x.model}${x.prov ? ' (' + x.prov + ')' : ''} em ${x.fecha}. A IA foi usada para ${x.tareas}. Por código, sem intervenção do modelo, realizaram-se ${x.codigo}. A IA trabalhou apenas com títulos e resumos, não com o texto integral das obras nem com fontes primárias. ${x.edit ? 'As secções «' + x.edit + '» foram editadas ou reescritas depois pela pessoa autora.' : 'O texto gerado não foi editado dentro da aplicação.'} A pessoa autora reviu [completar: o que se verificou à mão, por exemplo cada citação face à obra original] e assume a responsabilidade pelo conteúdo. Consumo registado: ${x.calls} chamadas ao modelo e ${x.tokens} tokens.`}
+};
+function declaracionIA(run) {
+  const D = DECL[run.outLang] || DECL.English, u = run.uso || {}, by = new Set((u.by || []).map(x => x.agent)), has = (...ids) => ids.some(i => by.has(i)) || run.ejemplo;
+  const tareas = [has('scout') && D.a, has('extractor') && D.b, has('contra') && D.c, has('crafter', 'scribe') && D.d, has('skeptic', 'verifier') && D.e, has('narrator', 'polish') && D.f, has('enhancer', 'results_synthesizer') && D.g].filter(Boolean);
+  const y = {Spanish: ' y ', Portuguese: ' e '}[run.outLang] || ' and ', une = a => a.length > 1 ? a.slice(0, -1).join(', ') + y + a[a.length - 1] : (a[0] || '');
+  const C = DECL_COD[run.outLang] || DECL_COD.English, cod = [run.flow?.sources && C.s(run.flow.sources), C.d, run.retract !== false && C.r, C.v, run.fichas && C.c].filter(Boolean);
+  const fecha = run.ts ? new Date(run.ts).toLocaleDateString({Spanish: 'es-ES', English: 'en-GB', Portuguese: 'pt-PT'}[run.outLang] || 'en-GB') : '';
+  return {titulo: D.t, texto: D.txt({v: run.version || APP_VERSION, doi: '10.5281/zenodo.21423295', model: run.model, prov: run.prov ? (PROV[run.prov]?.n || run.prov) : '', fecha, tareas: une(tareas) || D.d, codigo: une(cod), edit: (run.editadas || []).join(run.outLang === 'English' ? '”, “' : '», «'), calls: nfa(u.calls || 0), tokens: nfa((u.in || 0) + (u.out || 0))})};
+}
+
 function auditSection(text, N) {
   const ids = extractCites(text), valid = ids.filter(i => i >= 1 && i <= N), invalid = ids.filter(i => i < 1 || i > N), authorYear = text.match(AUTORANIO_RE) || [], words = wc(text);
   return {ids, valid, invalid, authorYear, words, density: words ? valid.length / words * 1000 : 0};
@@ -3292,6 +3541,10 @@ function metricRows(m, refScore) {   // [etiqueta, valor, estado, nota]
     [t('Referencias con DOI'), pct(m.doiRatio), 'neutro', t('en humanidades y derecho es normal que sea baja')],
     [t('Acceso abierto'), pct(m.oaRatio), 'neutro', t('proporción de referencias en abierto')],
     [t('Referencias retractadas'), String(m.retracted), m.retracted === 0 ? 'ok' : 'bad', t('comprobado en OpenAlex')],
+    ...(m.fichasN != null ? [
+      [t('Fichas con frase literal comprobada'), `${m.fichasOk}/${m.conResumen}`, !m.conResumen ? 'neutro' : m.fichasOk / m.conResumen >= 0.8 ? 'ok' : 'warn', t('sobre las obras con resumen; la frase figura en él (comprobado por código)')],
+      [t('Cifras sin respaldo en el resumen citado'), String(m.cifrasMal), m.cifrasMal === 0 ? 'ok' : 'warn', t('números del texto (cantidades, artículos, leyes) que no aparecen en el resumen de la obra que citan')],
+      [t('Afirmaciones marcadas sin evidencia'), String(m.huecosEv), m.huecosEv === 0 ? 'ok' : 'warn', t('el redactor dejó una marca en lugar de afirmar sin respaldo')]] : []),
     [t('Juicio del agente referee'), refScore || '—', 'neutro', t('autoevaluación del modelo, no calibrada: no es una medida de calidad')]
   ];
 }
@@ -3317,6 +3570,11 @@ const PRISMA_TXT = {
   Portuguese: f => `Foram consultadas ${f.nSources} bases bibliográficas (${f.sources}) com ${f.queries.length} consultas derivadas do tema e da terminologia própria da disciplina. ${f.soft ? `O período ${f.period} orientou a pesquisa sem funcionar como critério de exclusão, pelo que a bibliografia canónica anterior permanece no corpus. ` : `Aplicou-se o período ${f.period} como critério de exclusão, conservando sempre as monografias, os capítulos de livro e as obras sem ano declarado. `}A pesquisa recuperou ${f.identified} registos (${f.perSource.join('; ')}). A deduplicação fez-se por DOI normalizado e, subsidiariamente, por semelhança de título (índice de Jaccard ≥ 0,88 com coincidência de ano), fundindo ${f.duplicates} duplicados e deixando ${f.unique} registos únicos. Excluíram-se ${f.excludedYear} registos por ficarem fora do período e ${f.excludedRetracted} por constarem como retratados no OpenAlex, resultando ${f.eligible} registos elegíveis. Os ${f.inContext} registos mais bem classificados segundo um índice composto — percentil de citações por ano, atualidade num horizonte de quarenta anos, disponibilidade de resumo, confirmação em várias bases e condição de monografia ou capítulo — constituíram o corpus de citação, incorporado no texto como lista numerada. O documento final contém ${f.markers} marcadores de citação que resolvem contra ${f.cited} obras distintas; a correspondência entre cada marcador e a sua obra foi verificada por código, não pelo modelo de linguagem, e os marcadores não resolúveis foram eliminados automaticamente.`
 };
 const prismaTexto = (f, lang) => (PRISMA_TXT[lang] || PRISMA_TXT.English)(f);
+const FICHAS_TXT = {
+  Spanish: m => ` Un modelo de lenguaje extrajo de ${m.fichasN} resúmenes una ficha (enfoque, fuentes analizadas, tesis principal, si es tesis propia o posición ajena expuesta, y una frase literal del resumen); en ${m.fichasOk} de ellas se comprobó por código que la frase figura literalmente en el resumen. La redacción se hizo a partir de esas fichas, y los números atribuidos a cada cita se contrastaron por código con el resumen correspondiente. Solo se usaron títulos y resúmenes; no se leyeron textos completos ni fuentes primarias, y no se evaluó formalmente la calidad.`,
+  English: m => ` A language model extracted a card (approach, sources analysed, main thesis, whether it is the authors' own thesis or a position they only present, and a verbatim sentence from the abstract) from ${m.fichasN} abstracts; in ${m.fichasOk} of them code confirmed that the sentence appears verbatim in the abstract. The text was written from these cards, and the numbers attributed to each citation were checked by code against the corresponding abstract. Only titles and abstracts were used; no full texts or primary sources were read, and quality was not formally assessed.`,
+  Portuguese: m => ` Um modelo de linguagem extraiu de ${m.fichasN} resumos uma ficha (abordagem, fontes analisadas, tese principal, se é tese própria ou posição alheia exposta, e uma frase literal do resumo); em ${m.fichasOk} delas verificou-se por código que a frase consta literalmente do resumo. A redação fez-se a partir dessas fichas, e os números atribuídos a cada citação foram contrastados por código com o resumo correspondente. Usaram-se apenas títulos e resumos; não se leram textos integrais nem fontes primárias, e a qualidade não foi avaliada formalmente.`
+};
 
 /* ── reparación de una sección: lo que el modelo escribió → texto con solo citas válidas ── */
 function reparaSeccion(text, N) {
@@ -3336,6 +3594,8 @@ function cierraRun(c) {
   ['abstract', 'highlights', 'synth', 'trend'].forEach(k => { if (ex[k]) extras[k] = fin.sections['@' + k]; });
   const finalAudits = Object.entries(secsOk).map(([sec, tx]) => ({...auditSection(tx, N), section: sec}));
   const metrics = computeMetrics(secs, corpus, fin.refs, finalAudits, emit);
+  const fichas = c.fichas || [], cifras = cifrasSinRespaldo(secsOk, corpus).map(x => ({...x, frag: marcasLegibles(x.frag, corpus, c.outLang)})), huecosEv = huecosEvidencia(secs);
+  Object.assign(metrics, {fichasN: fichas.filter(x => x && x.hallazgo).length, fichasOk: fichas.filter(x => x && x.ok).length, conResumen: corpus.filter(conResumen).length, cifrasMal: cifras.length, huecosEv: huecosEv.length});
   const flow = {...(c.flow || {}), cited: fin.refs.length, markers: finalAudits.reduce((a, x) => a + x.valid.length, 0), model: c.model, date: new Date().toLocaleDateString(locale()), period: c.flow?.period, lang: c.outLang};
   const refs = fin.refs.map(r => ({n: r.n, paper: r.paper}));
   const scores = (c.auditF?.referee || []).map(r => r.score).filter(x => typeof x === 'number');
@@ -3345,14 +3605,15 @@ function cierraRun(c) {
     audits: finalAudits.map(a => ({section: a.section, words: a.words, valid: a.valid.length, density: a.density})), gaps: c.gaps || '',
     flow, corpus: corpus.map(p => ({...p})), allPapers: (c.allPapers || corpus).map(p => ({title: p.title, authors: (p.authors || []).slice(0, 3), year: p.year, journal: p.journal, publisher: p.publisher || '', itemType: p.itemType || 'article', doi: p.doi, citations: p.citations, sources: p.sources || [p.source], oa_status: p.oa_status, retracted: !!p.retracted})),
     excluded: (c.excluded || []).map(p => ({title: p.title, year: p.year, source: p.source, itemType: p.itemType || 'article'})), tiempo: c.tiempo || 0, uso: c.uso || null, traza: c.traza || null,
-    parcial: !!c.parcial, ejemplo: !!c.ejemplo, editado: false, cfgSnap: c.cfgSnap || null
+    parcial: !!c.parcial, ejemplo: !!c.ejemplo, editado: false, editadas: [], cfgSnap: c.cfgSnap || null,
+    fichas, contra: c.contra || '', cifras, huecosEv, scope: c.scope || '', retract: c.retract !== false
   };
 }
 function ejemploRun() {
   const e = EJ[LANG] || EJ.es, names = Object.keys(e.secs), y = new Date().getFullYear(), f = {...EJ_FLOW, period: `${y - 29}–${y}`};
   return cierraRun({topic: e.topic, outLang: SALIDA_DE_UI[LANG] || 'Spanish', cite: 'Chicago', disc: 'human', tipo: 'Estado de la cuestión', raw: e.secs, corpus: EJ_CORPUS.map(p => ({...p})), allPapers: EJ_CORPUS, excluded: [],
     extras: {abstract: e.abstract, keywords: e.kw, highlights: '', synth: e.synth, prisma: '1', trend: ''}, gaps: e.gaps,
-    auditF: {claims: e.audit.claims, cites: e.audit.cites, thread: [], referee: [{section: names[0], score: 3.5, text: t('Valoración de ejemplo: no procede de ningún modelo.')}]}, flow: f, model: 'demo', tiempo: 0, ejemplo: true});
+    auditF: {claims: e.audit.claims, cites: e.audit.cites, thread: [], referee: [{section: names[0], score: 3.5, text: t('Valoración de ejemplo: no procede de ningún modelo.')}]}, flow: f, model: 'demo', tiempo: 0, fichas: ejFichas(), contra: e.contra || '', ejemplo: true});
 }
 
 /* ── documento: Markdown completo o «plano» (sin tablas) para Word y LaTeX ── */
@@ -3365,7 +3626,7 @@ function secuencia(run) {   // [[titulo, texto, tipo]] en el orden del documento
   if (ex.trend) o.push([H.trend, ex.trend, 'trend']);
   return o;
 }
-const prismaCompleto = (run, ex) => ex.prisma ? ((PRISMA_TXT[run.outLang] ? prismaTexto(run.flow, run.outLang) : prismaTexto(run.flow, 'English')) + (ex.prismaAgent ? '\n\n' + ex.prismaAgent : '')) : '';
+const prismaCompleto = (run, ex) => ex.prisma ? ((PRISMA_TXT[run.outLang] ? prismaTexto(run.flow, run.outLang) : prismaTexto(run.flow, 'English')) + (run.metrics?.fichasN ? (FICHAS_TXT[run.outLang] || FICHAS_TXT.English)(run.metrics) : '') + (ex.prismaAgent ? '\n\n' + ex.prismaAgent : '')) : '';
 function docMd(run, {plano = false} = {}) {
   const H = HD(run.outLang), f = run.flow, m = run.metrics, u = run.uso, r2 = {...run, extras: {...run.extras, prisma: prismaCompleto(run, run.extras)}};
   let d = `# ${run.topic}\n## ${H.review}\n\n*Humanitas v${APP_VERSION} · ${f.date || ''} · ${run.model} · ${run.cite}${run.tipo ? ' · ' + t(run.tipo) : ''}*\n`;
@@ -3381,6 +3642,7 @@ function docMd(run, {plano = false} = {}) {
   d += plano ? run.allPapers.map((p, i) => `${i + 1}. ${p.title} — ${aut(p) || '—'} (${p.year || '—'}) · ${t(TIPO_ETQ[p.itemType] || 'Artículo')} ${p.doi ? 'doi:' + p.doi : ''}`).join('\n') + '\n'
     : `| # | ${t('Título')} | ${t('Autores')} | ${t('Año')} | ${t('Tipo')} | ${t('Fuente')} | ${t('Citas')} | OA | DOI |\n|---|---|---|---|---|---|---|---|---|\n` + run.allPapers.map((p, i) => `| ${i + 1} | ${String(p.title).slice(0, 60).replace(/\|/g, '/')} | ${aut(p) || '—'} | ${p.year || '—'} | ${t(TIPO_ETQ[p.itemType] || 'Artículo')} | ${(p.sources || []).join('/')} | ${p.citations || 0} | ${p.oa_status || '—'} | ${p.doi || '—'} |`).join('\n') + '\n';
   if (run.excluded.length) d += (plano ? `\n### ${t('Excluidos por periodo ({0})', run.excluded.length)}\n\n` + run.excluded.map((p, i) => `${i + 1}. ${p.title} (${p.year || '?'}) · ${p.source}`).join('\n') : `\n### ${t('Excluidos por periodo ({0})', run.excluded.length)}\n\n| # | ${t('Título')} | ${t('Año')} | ${t('Fuente')} |\n|---|---|---|---|\n` + run.excluded.map((p, i) => `| ${i + 1} | ${String(p.title).slice(0, 60).replace(/\|/g, '/')} | ${p.year || '?'} | ${p.source} |`).join('\n')) + '\n';
+  const dcl = declaracionIA(run); d += `\n---\n\n## ${t('Anexo C · {0}', dcl.titulo)}\n\n${dcl.texto}\n`;
   return d;
 }
 const TIPO_ETQ = {book: 'Monografía', 'book-chapter': 'Capítulo', dissertation: 'Tesis', report: 'Informe', article: 'Artículo'};
@@ -3416,31 +3678,32 @@ function integraSeccion(run, rawText) {
   if (modo !== 'num') ordenaRefs(run.refs, run.cite);   // autor-fecha: la bibliografía sigue alfabética
   return {text: out, emit: r.emit};
 }
+const marcaEditada = (run, k) => { run.editadas = run.editadas || []; if (!run.editadas.includes(k)) run.editadas.push(k); };
 async function regeneraSeccion(run, titulo, feedback) {
   const N = run.corpus.length, lang = run.outLang, target = Math.max(400, Math.floor(S.cfg.wc / Math.max(1, Object.keys(run.secs).length)));
   PARAR = false; USO.agente = 'crafter';
   const raw = await ag('crafter', [
     {role: 'system', content: `Eres un redactor de secciones académicas en ${DISCIPLINAS[run.disc]?.ambito || DISC().ambito}. Escribe en ${lang}. ${DISCIPLINAS[run.disc]?.voz || ''} Cita exclusivamente con índices [n] del corpus, 1 ≤ n ≤ ${N}.`},
-    {role: 'user', content: `Reescribe la sección "${titulo}" de un trabajo del tipo "${run.tipo || S.cfg.tipo}".\n${feedback ? 'Indicaciones de la persona usuaria: ' + scrub(feedback).t + '\n' : ''}\nCORPUS NUMERADO:\n${citationList(run.corpus)}\n\nExtensión ~${target} palabras. Tono académico. Cada párrafo con al menos una cita [n].`}], {temp: 0.6});
-  const r = integraSeccion(run, raw); run.secs[titulo] = r.text; run.editado = true; return r;
+    {role: 'user', content: `Reescribe la sección "${titulo}" de un trabajo del tipo "${run.tipo || S.cfg.tipo}".\n${feedback ? 'Indicaciones de la persona usuaria: ' + scrub(feedback).t + '\n' : ''}\nCORPUS NUMERADO:\n${listaEvidencia(run.corpus, run.fichas)}\n\nExtensión ~${target} palabras. Tono académico. Cada párrafo con al menos una cita [n].` + reglasEvidencia(lang, run.contra)}], {temp: 0.6});
+  const r = integraSeccion(run, raw); run.secs[titulo] = r.text; run.editado = true; marcaEditada(run, titulo); return r;
 }
 
 /* ══ PIPELINE ══ ent = {topic, kw, instr}: ya enmascarados */
 async function generaRevision(ent) {
   if (EJECUTANDO) return null;
   const c = S.cfg, o = c.opt, topic = ent.topic, kw = ent.kw, instr = ent.instr, lang = c.lang, cite = c.cite, wcT = c.wc, temp = c.temp, maxQ = c.maxQ, topP = c.topP, fast = o.fast;
-  const ins = instr ? '\n\nInstrucciones: ' + instr : '', yr = {from: Math.min(c.yfrom, c.yto), to: Math.max(c.yfrom, c.yto), soft: c.soft !== false}, apiYr = yr.soft ? null : yr, D = DISC(c), tipo = c.tipo || D.tipos[0];
+  const scope = ent.scope || '', ins = (instr ? '\n\nInstrucciones: ' + instr : '') + (scope ? '\n\nAlcance declarado (qué entra y qué no): ' + scope : ''), yr = {from: Math.min(c.yfrom, c.yto), to: Math.max(c.yfrom, c.yto), soft: c.soft !== false}, apiYr = yr.soft ? null : yr, D = DISC(c), tipo = c.tipo || D.tipos[0];
   const srcCfg = FUENTES.filter(f => c.srcs[f.id]).map(f => ({...f, fn: BUSCADORES[f.id], lim: parseInt(c.lim[f.id]) || 20}));
   EJECUTANDO = true; PARAR = false; usoReset(); LOGS.length = 0; const t0 = Date.now();
   const flow = {perSource: [], queries: [], identified: 0, duplicates: 0, unique: 0, excludedYear: 0, excludedRetracted: 0, eligible: 0, inContext: 0, nSources: srcCfg.length, sources: srcCfg.map(s => s.name).join(', '), period: `${yr.from}–${yr.to}`, soft: yr.soft};
   const rep0 = {emitidos: 0, fuera: 0, noAnc: 0}, sectionTexts = {}, auditF = {claims: [], cites: [], thread: [], referee: []}, extras = {abstract: '', keywords: '', highlights: '', synth: '', prisma: '', prismaAgent: '', trend: ''};
-  let corpus = [], allPapers = [], filteredOut = [], gapsText = '', plan = {research_questions: [], search_terms: [topic + (kw ? ' ' + kw : '')], key_areas: []}, queries = [];
+  let corpus = [], fichas = [], contraTxt = '', allPapers = [], filteredOut = [], gapsText = '', plan = {research_questions: [], search_terms: [topic + (kw ? ' ' + kw : '')], key_areas: []}, queries = [];
   const sys = x => ({role: 'system', content: x}), usr = x => ({role: 'user', content: x});
   try {
     /* ── FASE 1 · INVESTIGACIÓN ── */
     UIG.fase(1, 'active'); UIG.paso(0); log(t('📚 ── FASE 1: INVESTIGACIÓN ──'), 'info'); log(t('🎓 {0} · {1}', t(D.n), t(tipo)), 'info'); log(yr.soft ? t('📅 Periodo {0}–{1} en modo flexible: orienta la búsqueda pero no descarta obras anteriores.', yr.from, yr.to) : t('📅 Periodo estricto: {0}–{1} (se conservan las monografías y los capítulos).', yr.from, yr.to), 'info'); log(t('🤖 Explorador: planificando la búsqueda…'), 'info');
-    try { const j = await ag('scout', [usr(rell(promptDe('scout'), {topic, maxQ}))], {json: true, temp: 0.5}); if (j && typeof j === 'object') plan = {...plan, ...j}; log(t('✅ Explorador: {0}', (plan.key_areas || []).join(' · ')), 'ok'); }
-    catch (e) { if (e.message === '__STOP__') throw e; log(t('⚠ El explorador no devolvió JSON válido: se usa la consulta directa.'), 'warn'); }
+    try { const j = await ag('scout', [usr(rell(promptDe('scout'), {topic, maxQ}) + (scope ? `\nAlcance declarado (qué entra y qué no): ${scope}` : ''))], {json: true, temp: 0.5}); if (j && typeof j === 'object') plan = {...plan, ...j}; log(t('✅ Explorador: {0}', (plan.key_areas || []).join(' · ')), 'ok'); }
+    catch (e) { if (e.message === '__STOP__' || errFatal(e)) throw e; log(t('⚠ El explorador falló ({0}): se usa la consulta directa.', e.message), 'warn'); }
     queries = (Array.isArray(plan.search_terms) && plan.search_terms.length ? plan.search_terms : [topic]).slice(0, maxQ).map(q => String(q)).map(q => kw ? `${q} ${kw}` : q); flow.queries = queries;
     const jobs = []; queries.forEach((q, qi) => srcCfg.forEach(s => jobs.push({q, qi, s})));
     log(t('🔍 {0} búsquedas ({1} consultas × {2} fuentes) · concurrencia {3}', jobs.length, queries.length, srcCfg.length, c.conc), 'info'); srcReset();
@@ -3459,7 +3722,30 @@ async function generaRevision(ent) {
     }
     allPapers = rankPapers(allPapers, c.sort); flow.eligible = allPapers.length; log(t('📊 Corpus final: {0} obras', allPapers.length), 'ok');
     if (!(await UIG.checkpoint(allPapers, yr, topP))) throw PARADO();
-    corpus = allPapers.slice(0, topP); flow.inContext = corpus.length; const papersF = citationList(corpus), N = corpus.length;
+    corpus = allPapers.slice(0, topP); flow.inContext = corpus.length; const N = corpus.length;
+    /* 3.2 · fichas de las obras con resumen (la frase literal la comprueba el código) y debates entre fichas */
+    fichas = new Array(N).fill(null);
+    const conAbsIdx = corpus.map((p, i) => i).filter(i => conResumen(corpus[i]));
+    if (conAbsIdx.length) {
+      log(t('🗂 Extractor: fichas de {0} obras con resumen ({1} sin resumen se citan por su título)…', conAbsIdx.length, N - conAbsIdx.length), 'info');
+      for (let b = 0; b < conAbsIdx.length; b += 10) {
+        if (PARAR) throw PARADO(); const lote = conAbsIdx.slice(b, b + 10);
+        try {
+          const j = await ag('extractor', [sys(`Eres un documentalista de ${D.ambito}. Devuelve solo JSON.`), usr(rell(promptDe('extractor'), {lang, papers: lote.map(i => `[${i + 1}] ${corpus[i].title} (${corpus[i].year || '?'})\nResumen: ${corpus[i].abstract.slice(0, 1800)}`).join('\n\n')}))], {json: true, temp: 0.1});
+          (Array.isArray(j?.fichas) ? j.fichas : Array.isArray(j) ? j : []).forEach(o => { const n = parseInt(o && o.n); if (lote.includes(n - 1)) fichas[n - 1] = fichaDe(o, corpus[n - 1]); });
+        } catch (e) { if (e.message === '__STOP__' || errFatal(e)) throw e; log(t('⚠ Extractor: un lote de fichas falló ({0}); esas obras se citan con su resumen.', e.message), 'warn'); }
+      }
+      const nF = fichas.filter(x => x && x.hallazgo).length, nOk = fichas.filter(x => x && x.ok).length;
+      log(t('✅ Fichas: {0} extraídas · {1} con la frase literal comprobada en el resumen', nF, nOk), nOk ? 'ok' : 'warn');
+      if (nF >= 4) {
+        try {
+          const lista = fichas.map((f, i) => f && f.hallazgo ? `[${i + 1}] (${f.diseno || '?'}; ${f.tipo === 'contexto' ? 'posición ajena' : 'tesis propia'}) ${f.hallazgo}` : '').filter(Boolean).join('\n');
+          contraTxt = filtraContra(await ag('contra', [sys(`Eres un especialista en ${D.ambito} que compara posiciones. Escribe en ${lang}.`), usr(rell(promptDe('contra'), {topic, fichas: lista}))], {temp: 0.2}), N);
+          log(contraTxt ? t('⚖️ Debates entre obras: {0}', contraTxt.split('\n').length) : t('⚖️ No se detectaron debates entre obras.'), 'ok');
+        } catch (e) { if (e.message === '__STOP__' || errFatal(e)) throw e; }
+      }
+    }
+    const papersF = listaEvidencia(corpus, fichas), reglasEv = reglasEvidencia(lang, contraTxt);
     const meta = Math.min(40, Math.max(Math.min(30, N), Math.round(N * 0.7))), citados = new Set();   // objetivo de obras distintas citadas
     log(t('🔖 Corpus de citación fijado: {0} obras numeradas [1]–[{0}]', N), 'ok');
 
@@ -3483,7 +3769,7 @@ async function generaRevision(ent) {
     UIG.fase(2, 'active'); UIG.paso(2); log(t('🏗️ ── FASE 2: ESTRUCTURA ──'), 'info');
     let structure = estructuraDef(c.disc, lang, wcT);
     try { const sj = await ag('architect', [usr(rell(promptDe('architect'), {topic, wc: wcT, lang, instructions: instr ? '\nInstrucciones: ' + instr + '\n' : ''}))], {json: true, temp: 0.5}); if (sj && typeof sj === 'object' && Object.keys(sj).length > 3) { structure = {}; Object.entries(sj).forEach(([k, v]) => { structure[k] = parseInt(v) || 400; }); } log(t('✅ Arquitecto: {0}', Object.keys(structure).join(' → ')), 'ok'); }
-    catch (e) { if (e.message === '__STOP__') throw e; log(t('⚠ Se usa la estructura por defecto.'), 'warn'); }
+    catch (e) { if (e.message === '__STOP__' || errFatal(e)) throw e; log(t('⚠ Se usa la estructura por defecto.') + ' (' + e.message + ')', 'warn'); }
     UIG.fase(2, 'done');
 
     /* ── FASE 3 · REDACCIÓN (citas ancladas, validadas por código) ── */
@@ -3492,12 +3778,12 @@ async function generaRevision(ent) {
     for (let i = 0; i < titles.length; i++) {
       if (PARAR) throw PARADO(); const sec = titles[i], tgt = structure[sec]; UIG.sec(sec, i + 1, titles.length); log(t('✍️ Redactor: «{0}» (~{1} palabras)…', sec, tgt), 'info');
       let text = await ag('crafter', [sys(`Eres un redactor de secciones académicas para un trabajo del tipo "${tipo}" en ${D.ambito}. Escribe en ${lang}. ${D.voz} Estilo de citación final: ${cite} (la conversión la hace el programa después). REGLA INVIOLABLE: cita únicamente con los índices numéricos [n] del corpus, donde 1 ≤ n ≤ ${N}. Nunca escribas nombres de autores entre corchetes ni inventes referencias.`),
-        usr(rell(promptDe('crafter'), {section: sec, topic, target: tgt, n: N, instructions: ins, gaps: gapsText ? gapsText.slice(0, 600) : 'N/D', review: main, signal, papers: papersF}) + coberturaSec(N, citados, Math.min(N, Math.ceil(meta / titles.length) + 2)))], {temp});
+        usr(rell(promptDe('crafter'), {section: sec, topic, target: tgt, n: N, instructions: ins, gaps: gapsText ? gapsText.slice(0, 600) : 'N/D', review: main, signal, papers: papersF}) + coberturaSec(N, citados, Math.min(N, Math.ceil(meta / titles.length) + 2)) + reglasEv)], {temp});
       let a = auditSection(text, N); rep0.emitidos += a.ids.length; rep0.fuera += a.invalid.length; rep0.noAnc += a.authorYear.length;
       if (a.invalid.length || a.authorYear.length) { log(t('⚠ «{0}»: {1} citas fuera de rango, {2} citas no ancladas. Reparando…', sec, a.invalid.length, a.authorYear.length), 'warn'); text = quitaAutorAnio(stripInvalidCites(text, N)); a = auditSection(text, N); }
       if (a.valid.length === 0 && a.words > 80) {
         log(t('⚠ «{0}» sin ninguna cita: se reescribe exigiendo citas…', sec), 'warn');
-        try { const rw = await ag('crafter', [sys(`Escribe en ${lang}. Cada afirmación sustantiva debe ir seguida de una cita [n] con 1 ≤ n ≤ ${N}.`), usr(`Reescribe este texto añadiendo las citas [n] que faltan, sin cambiar su contenido. Corpus numerado:\n\n${papersF}\n\nTEXTO:\n${text}`)], {temp: 0.3}), ar = auditSection(rw, N); rep0.emitidos += ar.ids.length; rep0.fuera += ar.invalid.length; rep0.noAnc += ar.authorYear.length; text = quitaAutorAnio(stripInvalidCites(rw, N)); a = auditSection(text, N); } catch (e) { if (e.message === '__STOP__') throw e; }
+        try { const rw = await ag('crafter', [sys(`Escribe en ${lang}. Cada afirmación sustantiva debe ir seguida de una cita [n] con 1 ≤ n ≤ ${N}.`), usr(`Reescribe este texto añadiendo las citas [n] que faltan, sin cambiar su contenido. Si una afirmación no la respalda ninguna ficha, sustitúyela por [${marcaEv(lang)}: qué falta]. Corpus numerado:\n\n${papersF}\n\nTEXTO:\n${text}`)], {temp: 0.3}), ar = auditSection(rw, N); rep0.emitidos += ar.ids.length; rep0.fuera += ar.invalid.length; rep0.noAnc += ar.authorYear.length; text = quitaAutorAnio(stripInvalidCites(rw, N)); a = auditSection(text, N); } catch (e) { if (e.message === '__STOP__' || errFatal(e)) throw e; }
       }
       if (o.thread && prev && i > 0) {
         const note = await ag('thread', [usr(`Revisa la transición entre dos secciones consecutivas.\nANTERIOR (final):\n${prev.slice(-500)}\nACTUAL (inicio):\n${text.slice(0, 500)}\nSi hay repetición o salto lógico, indícalo en 1-2 frases. Si la transición es correcta, responde exactamente: OK.`)], {temp: 0.3});
@@ -3505,7 +3791,7 @@ async function generaRevision(ent) {
       }
       if (o.narrator) {
         try { const refined = await ag('narrator', [sys(`Eres un editor de estilo para ${D.ambito}. Escribe en ${lang}. No alteres, elimines ni reordenes los marcadores de cita [n].`), usr(rell(promptDe('narrator'), {text}))], {temp}), a2 = auditSection(refined, N);
-          if (a2.valid.length >= a.valid.length * 0.9) { text = refined; a = a2; } else log(t('⚠ El pulido de estilo se descarta en «{0}»: habría eliminado {1} citas.', sec, a.valid.length - a2.valid.length), 'warn'); } catch (e) { if (e.message === '__STOP__') throw e; }
+          if (a2.valid.length >= a.valid.length * 0.9) { text = refined; a = a2; } else log(t('⚠ El pulido de estilo se descarta en «{0}»: habría eliminado {1} citas.', sec, a.valid.length - a2.valid.length), 'warn'); } catch (e) { if (e.message === '__STOP__' || errFatal(e)) throw e; }
       }
       sectionTexts[sec] = text; prev = text; a.valid.forEach(n => citados.add(n)); log(t('✅ «{0}»: {1} palabras · {2} citas · {3}/1.000', sec, a.words, a.valid.length, dec(a.density)), a.valid.length ? 'ok' : 'warn');
     }
@@ -3519,13 +3805,13 @@ async function generaRevision(ent) {
           const falta = meta - citados.size, min = Math.min(pend.length, Math.ceil(falta / (titles.length - i))), a0 = auditSection(sectionTexts[sec], N), d0 = new Set(a0.valid);
           try {
             const rw = await ag('crafter', [sys(`Eres un redactor de secciones académicas. Escribe en ${lang}. Cita únicamente con índices [n], 1 ≤ n ≤ ${N}. No elimines ni cambies las citas existentes.`),
-              usr(`Amplía la sección "${sec}" integrando al menos ${min} (y hasta ${falta}) de las obras listadas abajo. Usa las que su descripción respalde una afirmación pertinente para esta sección; descarta solo las que no tengan relación con ella. Añade frases o matices con su cita [n] (usa exactamente esos índices). No elimines texto ni citas existentes.\n\nOBRAS A INTEGRAR:\n${pend.map(n => citationList([corpus[n - 1]]).replace(/^\[1\]/, `[${n}]`)).join('\n\n')}\n\nTEXTO:\n${sectionTexts[sec]}`)], {temp: 0.3});
+              usr(`Amplía la sección "${sec}" integrando al menos ${min} (y hasta ${falta}) de las obras listadas abajo. Usa las que su descripción respalde una afirmación pertinente para esta sección; descarta solo las que no tengan relación con ella. Añade frases o matices con su cita [n] (usa exactamente esos índices), sin afirmar más de lo que dice cada ficha. No elimines texto ni citas existentes.\n\nOBRAS A INTEGRAR:\n${pend.map(n => fichaLinea(corpus[n - 1], n, fichas[n - 1])).join('\n\n')}\n\nTEXTO:\n${sectionTexts[sec]}`)], {temp: 0.3});
             const ar = auditSection(rw, N); rep0.emitidos += Math.max(0, ar.ids.length - a0.ids.length); rep0.fuera += ar.invalid.length; rep0.noAnc += ar.authorYear.length;
             const limpio = quitaAutorAnio(stripInvalidCites(rw, N)), a1 = auditSection(limpio, N), nuevos = [...new Set(a1.valid)].filter(n => !d0.has(n) && !citados.has(n));
             const perdidas = [...d0].filter(n => !a1.valid.includes(n)), corto = a1.words < a0.words * 0.9;
             if (nuevos.length && !perdidas.length && !corto) { sectionTexts[sec] = limpio; a1.valid.forEach(n => citados.add(n)); log(t('➕ «{0}»: +{1} obras integradas', sec, nuevos.length), 'ok'); }
             else log(t('↩️ «{0}»: cambio descartado ({1})', sec, [!nuevos.length && t('no añade obras nuevas'), perdidas.length && t('pierde citas {0}', perdidas.map(n => `[${n}]`).join(' ')), corto && t('recorta el texto de {0} a {1} palabras', a0.words, a1.words)].filter(Boolean).join('; ')), 'warn');
-          } catch (e) { if (e.message === '__STOP__') throw e; log(t('↩️ «{0}»: cambio descartado ({1})', sec, e.message), 'warn'); }
+          } catch (e) { if (e.message === '__STOP__' || errFatal(e)) throw e; log(t('↩️ «{0}»: cambio descartado ({1})', sec, e.message), 'warn'); }
         }
       }
       log(t('📚 Cobertura final: {0} de {1} obras citadas', citados.size, N), citados.size >= meta ? 'ok' : 'warn');
@@ -3535,12 +3821,13 @@ async function generaRevision(ent) {
     /* ── FASE 4 · VALIDACIÓN (los hallazgos se usan: van a la sección Auditoría) ── */
     if (!fast) {
       UIG.fase(4, 'active'); UIG.paso(4); log(t('🔍 ── FASE 4: VALIDACIÓN ──'), 'info');
-      const refs30 = corpus.map((p, i) => `[${i + 1}] ${(p.authors || []).slice(0, 3).join(', ')}. ${p.title}. ${p.journal || ''}, ${p.year || ''}.`).join('\n');
+      /* revisor ciego: solo el texto de la sección y las fichas de lo que cita (sin prompts ni contexto de redacción) */
+      const fichasCitadas = txt => Array.from(new Set(extractCites(txt))).filter(n => n >= 1 && n <= N).sort((a, b) => a - b).map(n => fichaLinea(corpus[n - 1], n, fichas[n - 1])).join('\n\n') || '(sin citas)';
       for (const [sec, txt] of Object.entries(sectionTexts)) {
         if (PARAR) throw PARADO();
         if (o.audit) {
           const sk = await ag('skeptic', [sys(`Responde en ${lang}.`), usr(rell(promptDe('skeptic'), {text: txt}))], {temp: 0.3}); if (sk && !/^(ninguna|none|ok)\.?$/i.test(sk.trim())) auditF.claims.push({section: sec, text: sk});
-          const vf = await ag('verifier', [sys(`Responde en ${lang}.`), usr(rell(promptDe('verifier'), {text: txt, refs: refs30}))], {temp: 0.3}); if (vf && !/^(ok|correcto)\.?$/i.test(vf.trim())) auditF.cites.push({section: sec, text: vf});
+          const vf = await ag('verifier', [sys(`Eres un revisor independiente y escéptico. Responde en ${lang}.`), usr(rell(promptDe('verifier'), {text: txt, refs: fichasCitadas(txt)}))], {temp: 0.2}); if (vf && !/^(ok|correcto)\.?$/i.test(vf.trim())) auditF.cites.push({section: sec, text: vf});
         }
         const rev = await ag('referee', [sys(`Responde en ${lang}.`), usr(rell(promptDe('referee'), {text: txt.slice(0, 2500)}))], {temp: 0.3}), e = {section: sec, text: rev}, mm = rev.match(/OVERALL[:\s]+(\d+(?:[.,]\d+)?)\s*\/\s*5/i); if (mm) e.score = parseFloat(mm[1].replace(',', '.')); auditF.referee.push(e);
       }
@@ -3550,7 +3837,7 @@ async function generaRevision(ent) {
       for (const sec of Object.keys(sectionTexts)) {
         if (PARAR) throw PARADO();
         try { const b = auditSection(sectionTexts[sec], N), pol = await ag('polish', [sys(`Eres un editor final de textos de ${D.ambito}. Escribe en ${lang}. Los marcadores [n] son inviolables: no los elimines, no los muevas de frase, no los renumeres.`), usr(rell(promptDe('polish'), {text: sectionTexts[sec]}))], {temp: Math.min(temp, 0.4)}), a2 = auditSection(pol, N);
-          if (a2.valid.length >= b.valid.length * 0.95) sectionTexts[sec] = stripInvalidCites(pol, N); else log(t('⚠ El pulido final se descarta en «{0}»: perdía {1} citas.', sec, b.valid.length - a2.valid.length), 'warn'); } catch (e) { if (e.message === '__STOP__') throw e; }
+          if (a2.valid.length >= b.valid.length * 0.95) sectionTexts[sec] = stripInvalidCites(pol, N); else log(t('⚠ El pulido final se descarta en «{0}»: perdía {1} citas.', sec, b.valid.length - a2.valid.length), 'warn'); } catch (e) { if (e.message === '__STOP__' || errFatal(e)) throw e; }
       }
       if (o.enhancer) {
         log(t('🤖 Editor de publicación: resumen, palabras clave y destacados…'), 'info');
@@ -3563,10 +3850,10 @@ async function generaRevision(ent) {
 
     /* ── Cierre: renumeración y métricas primero; después, con los recuentos finales, metodología y síntesis ── */
     extras.prisma = o.prisma ? '1' : '';
-    const run = cierraRun({topic: ent.topic, outLang: lang, cite, disc: c.disc, tipo, raw: sectionTexts, rep0, corpus, allPapers, excluded: filteredOut, extras, gaps: gapsText, auditF, flow, model: getMod(), prov: getProv()});
+    const run = cierraRun({topic: ent.topic, outLang: lang, cite, disc: c.disc, tipo, raw: sectionTexts, rep0, corpus, allPapers, excluded: filteredOut, extras, gaps: gapsText, auditF, flow, model: getMod(), prov: getProv(), fichas, contra: contraTxt, scope, retract: !!o.retract});
     if (o.prisma) {
       log(t('🤖 Metodólogo: sección PRISMA con recuentos reales…'), 'info');
-      try { run.extras.prismaAgent = await ag('methodology', [sys(`Eres metodólogo en ${D.ambito}. Escribe en ${lang}.`), usr(rell(promptDe('methodology'), {sources: run.flow.sources, queries: queries.join('; '), period: run.flow.period, count: allPapers.length, flow: JSON.stringify(run.flow)}))], {temp: 0.3}); } catch (e) { if (e.message === '__STOP__') throw e; }
+      try { run.extras.prismaAgent = await ag('methodology', [sys(`Eres metodólogo en ${D.ambito}. Escribe en ${lang}.`), usr(rell(promptDe('methodology'), {sources: run.flow.sources, queries: queries.join('; '), period: run.flow.period, count: allPapers.length, flow: JSON.stringify(run.flow), procedure: procedimientoReal(run.flow, fichas, scope, corpus)}))], {temp: 0.3}); } catch (e) { if (e.message === '__STOP__' || errFatal(e)) throw e; }
     }
     if (o.synth) run.extras.synth = await ag('results_synthesizer', [sys(`Eres sintetizador de aportaciones en ${D.ambito}. Escribe en ${lang}.`), usr(rell(promptDe('results_synthesizer'), {text: Object.values(run.secs).join('\n\n').slice(0, 6000)}))], {temp});
     UIG.agente(null);
@@ -3576,7 +3863,8 @@ async function generaRevision(ent) {
       prompts: Object.fromEntries(Object.keys(DEFAULT_AGENT_PROMPTS).map(k => [k, promptDe(k)])), agent_tokens: Object.fromEntries(AGENTS.map(a => [a.id, tokensDe(a.id)])), prisma_flow: run.flow, metrics: run.metrics,
       usage: {prompt_tokens: uso.in, completion_tokens: uso.out, calls: uso.calls, price_per_million: uso.price, cost_usd: uso.cost, by_agent: uso.by},
       corpus: corpus.map((p, i) => ({n: i + 1, title: p.title, authors: p.authors, year: p.year, journal: p.journal, publisher: p.publisher || '', item_type: p.itemType || 'article', doi: p.doi, url: p.url, citations: p.citations, sources: p.sources || [p.source], oa_status: p.oa_status, retracted: !!p.retracted})),
-      references: run.refs.map(r => ({n: r.n, doi: r.paper.doi, title: r.paper.title, formatted: refLine(r, cite, lang)})), audit: auditF, sections: run.secs, extras: run.extras};
+      references: run.refs.map(r => ({n: r.n, doi: r.paper.doi, title: r.paper.title, formatted: refLine(r, cite, lang)})), audit: auditF, sections: run.secs, extras: run.extras,
+      scope, evidence_cards: fichas.map((f, i) => f ? {n: i + 1, approach: f.diseno, sources_analysed: f.muestra, thesis: f.hallazgo, sentence: f.frase, own_thesis: f.tipo !== 'contexto', verified: f.ok} : null).filter(Boolean), debates: contraTxt, unsupported_figures: run.cifras, evidence_needed: run.huecosEv, ai_use_declaration: declaracionIA(run).texto};
     log(t('🎉 Completado en {0} s · {1} obras · {2} referencias · {3} de citas resueltas', run.tiempo, allPapers.length, run.refs.length, pct(run.metrics.resolved)), 'ok');
     return run;
   } catch (e) {
@@ -3584,7 +3872,7 @@ async function generaRevision(ent) {
     else { log('❌ ' + e.message, 'err'); e.fatal = true; }
     if (Object.keys(sectionTexts).length && corpus.length) {   // borrador parcial: lo que ya está escrito no se pierde
       log(t('💾 Se conserva el borrador parcial.'), 'warn');
-      const run = cierraRun({topic: ent.topic, outLang: lang, cite, disc: c.disc, tipo, raw: sectionTexts, rep0, corpus, allPapers, excluded: filteredOut, extras: {abstract: '', keywords: '', highlights: '', synth: '', prisma: '', trend: ''}, gaps: gapsText, auditF, flow, model: getMod(), prov: getProv(), tiempo: Math.round((Date.now() - t0) / 1000), uso: usoResumen(), parcial: true});
+      const run = cierraRun({topic: ent.topic, outLang: lang, cite, disc: c.disc, tipo, raw: sectionTexts, rep0, corpus, allPapers, excluded: filteredOut, extras: {abstract: '', keywords: '', highlights: '', synth: '', prisma: '', trend: ''}, gaps: gapsText, auditF, flow, model: getMod(), prov: getProv(), fichas, contra: contraTxt, scope, retract: !!o.retract, tiempo: Math.round((Date.now() - t0) / 1000), uso: usoResumen(), parcial: true});
       run.traza = {app: 'Humanitas', version: APP_VERSION, generated_at: run.ts, partial: true, discipline: c.disc, work_type: tipo, topic: ent.topic, queries, usage: usoResumen(), corpus: corpus.map((p, i) => ({n: i + 1, title: p.title, doi: p.doi, year: p.year})), sections: run.secs}; if (e.message !== '__STOP__') run.error = e.message; return run;
     }
     if (e.message !== '__STOP__') throw e; return null;
@@ -3663,7 +3951,7 @@ function rellenaSelects() {
 }
 function pintaTema() {
   const c = S.cfg; rellenaSelects(); pintaModos(); pintaDisc();
-  $('topic').value = c.topic; $('outLang').value = c.lang; $('citeStyle').value = c.cite; $('kw').value = c.kw;
+  $('topic').value = c.topic; $('outLang').value = c.lang; $('citeStyle').value = c.cite; $('kw').value = c.kw; $('scope').value = c.scope || '';
 }
 
 /* ── 2 · fuentes ── */
@@ -3705,6 +3993,7 @@ function enlazaForm() {
   const c = S.cfg, on = (id, ev, fn) => { const el = $(id); if (el) el.addEventListener(ev, fn); };
   on('topic', 'input', e => { c.topic = e.target.value; guarda(); });
   on('kw', 'input', e => { c.kw = e.target.value; guarda(); });
+  on('scope', 'input', e => { c.scope = e.target.value; guarda(); });
   on('outLang', 'change', e => { c.lang = e.target.value; c.langAuto = false; guarda(); });
   on('citeStyle', 'change', e => { c.cite = e.target.value; guarda(); });
   on('modeGrid', 'click', e => { const b = e.target.closest('[data-modo]'); if (b) aplicaPreset(b.dataset.modo); });
@@ -3783,11 +4072,11 @@ $('btnGen').onclick = async () => {
   if (!yearsOk()) { toast(t('El año de inicio debe ser menor que el de fin')); return go(2); }
   if (!nFuentes() && !S.imported.length) { toast(t('Activa al menos una base o importa un corpus propio')); return go(2); }
   if (!pideClave()) return;
-  const T = scrub(c.topic), K = scrub(c.kw), I = scrub(c.instr), masks = T.n + K.n + I.n;
-  if (!(await pideEnvioRev([`${t('Tema')}: ${T.t}`, K.t ? `${t('Palabras clave')}: ${K.t}` : '', I.t ? `${t('Instrucciones')}: ${I.t}` : '', `${t('Trabajo')}: ${DISC().n} · ${c.tipo}`, `${t('Idioma de la revisión')}: ${c.lang} · ${c.cite}`].filter(Boolean), masks, FUENTES.filter(f => c.srcs[f.id]).map(f => f.name).join(', ')))) return;
+  const T = scrub(c.topic), K = scrub(c.kw), I = scrub(c.instr), A = scrub(c.scope || ''), masks = T.n + K.n + I.n + A.n;
+  if (!(await pideEnvioRev([`${t('Tema')}: ${T.t}`, K.t ? `${t('Palabras clave')}: ${K.t}` : '', I.t ? `${t('Instrucciones')}: ${I.t}` : '', A.t ? `${t('Alcance')}: ${A.t}` : '', `${t('Trabajo')}: ${DISC().n} · ${c.tipo}`, `${t('Idioma de la revisión')}: ${c.lang} · ${c.cite}`].filter(Boolean), masks, FUENTES.filter(f => c.srcs[f.id]).map(f => f.name).join(', ')))) return;
   FASE_ST = {}; PASO_I = 0; AGENTE_ACT = null; SEC_ACT = null; $('logPanel').innerHTML = ''; $('genErr').hidden = true; EJECUTANDO_UI(true);
   let run = null;
-  try { run = await generaRevision({topic: T.t, kw: K.t, instr: I.t}); }
+  try { run = await generaRevision({topic: T.t, kw: K.t, instr: I.t, scope: A.t}); }
   catch (e) { $('genErr').textContent = e.message; $('genErr').hidden = false; toast(e.message, 9000); }
   EJECUTANDO_UI(false);
   if (run) { S.run = run; await guardaHist(run); await guardaYa(); if (run.error) { $('genErr').textContent = run.error; $('genErr').hidden = false; } UIG.paso(run.parcial ? PASO_I : 6); pintaGenerar(); }
@@ -3860,7 +4149,7 @@ $('artBody').addEventListener('click', async e => {
   }
 });
 $('artBody').addEventListener('input', e => {
-  const ta = e.target.closest('.fa-edit'); if (!ta || !S.run) return; const k = Object.keys(S.run.secs)[+ta.dataset.e]; S.run.secs[k] = ta.value; S.run.editado = true;
+  const ta = e.target.closest('.fa-edit'); if (!ta || !S.run) return; const k = Object.keys(S.run.secs)[+ta.dataset.e]; S.run.secs[k] = ta.value; S.run.editado = true; marcaEditada(S.run, k);
   const v = ta.closest('.fa-sec-b').querySelector('.fa-view'); v.innerHTML = md(ta.value); guarda();
 });
 const needRun = () => { if (!S.run) { toast(t('Aún no hay ninguna revisión')); return false; } return true; };
@@ -3869,6 +4158,13 @@ $('btnTxt').onclick = () => needRun() && dl(`humanitas_${slugDe(S.run)}.txt`, do
 $('btnTex').onclick = () => needRun() && dl(`humanitas_${slugDe(S.run)}.tex`, latexDe(S.run), 'text/plain');
 $('btnBib').onclick = () => { if (!needRun()) return; if (!S.run.refs.length) return toast(t('No hay referencias que exportar todavía.')); dl(`humanitas_${slugDe(S.run)}.bib`, bibtexDe(S.run), 'text/plain'); };
 $('btnJson').onclick = () => needRun() && dl(`humanitas_run_${slugDe(S.run)}.json`, JSON.stringify(trazaDe(S.run), null, 2), 'application/json');
+function fichasCsv(run) {
+  const q = v => '"' + String(v ?? '').replace(/"/g, '""') + '"', nFin = new Map(run.refs.map(r => [idPaper(r.paper), r.n]));
+  const head = ['n_corpus', 'n_referencia', 'titulo', 'anio', 'tipo_documental', 'doi', 'enfoque', 'fuentes_analizadas', 'tipo_tesis', 'tesis', 'frase_del_resumen', 'frase_comprobada', 'citada'];
+  const rows = run.corpus.map((p, i) => { const f = (run.fichas || [])[i] || {}, n = nFin.get(idPaper(p)); return [i + 1, n || '', p.title, p.year || '', p.itemType || 'article', p.doi || '', f.diseno || '', f.muestra || '', f.hallazgo ? (f.tipo === 'contexto' ? 'posicion_ajena' : 'propia') : '', f.hallazgo || '', f.frase || '', f.hallazgo ? (f.ok ? 'si' : 'no') : (conResumen(p) ? '' : 'sin_resumen'), n ? 'si' : 'no']; });
+  return '\ufeff' + [head, ...rows].map(r => r.map(q).join(',')).join('\r\n');
+}
+$('btnFichas').onclick = () => { if (!needRun()) return; if (!(S.run.fichas || []).some(Boolean)) return toast(t('Esta revisión no tiene fichas (versión anterior a la 3.2).')); dl(`humanitas_fichas_${slugDe(S.run)}.csv`, fichasCsv(S.run), 'text/csv'); };
 $('btnCopy').onclick = async () => { if (!needRun()) return; try { await navigator.clipboard.writeText(docMd(S.run)); toast(t('Copiado al portapapeles')); } catch { toast(t('No se pudo copiar: usa Markdown o Texto')); } };
 $('btnDocx').onclick = async () => {
   if (!needRun()) return; const r = S.run;
@@ -3884,18 +4180,28 @@ function pintaAuditoria() {
   h += `<div class="card"><h3>${esc(t('Métricas verificables'))}</h3><div class="table-wrap"><table><thead><tr><th>${esc(t('Métrica'))}</th><th>${esc(t('Valor'))}</th><th>${esc(t('Interpretación'))}</th></tr></thead><tbody>${rows.map(x => `<tr><td>${esc(x[0])}</td><td class="${col[x[2]]}"><b>${esc(x[1])}</b></td><td>${esc(x[3])}</td></tr>`).join('')}</tbody></table></div></div>`;
   h += `<div class="card"><h3>${esc(t('Citación por sección'))}</h3><div class="table-wrap"><table><thead><tr><th>${esc(t('Sección'))}</th><th>${esc(t('Palabras'))}</th><th>${esc(t('Citas válidas'))}</th><th>${esc(t('Densidad'))}</th></tr></thead><tbody>${(r.audits || []).map(a => `<tr><td>${esc(a.section)}</td><td>${nfa(a.words)}</td><td class="${a.valid ? '' : 'fa-bad'}">${a.valid}</td><td>${esc(dec(a.density))}</td></tr>`).join('')}</tbody></table></div></div>`;
   const lista = (tit, arr, vacioT) => `<div class="card"><h3>${esc(tit)}</h3>${arr && arr.length ? arr.map(x => `<div class="fa-find"><b>${esc(x.section)}</b><p>${esc(x.text)}</p></div>`).join('') : `<p class="help fa-ok">${esc(vacioT)}</p>`}</div>`;
-  h += lista(t('Afirmaciones sin respaldo (agente escéptico)'), A.claims, t('Sin hallazgos, o el agente no se ejecutó.')) + lista(t('Encaje entre cita y referencia (agente verificador)'), A.cites, t('Sin hallazgos, o el agente no se ejecutó.')) + lista(t('Transiciones entre secciones (agente de coherencia)'), A.thread, t('Sin hallazgos, o el agente no se ejecutó.'));
+  if (r.fichas) {
+    const lb = x => (x || []).map(n => r.corpus[n - 1] ? authorYearLabel(r.corpus[n - 1], r.outLang) : '').filter(Boolean).join('; ');
+    h += `<div class="card"><h3>${esc(t('Cifras sin respaldo en el resumen citado (comprobación por código)'))}</h3><p class="help" style="margin-top:0">${esc(t('Números del texto (cantidades, porcentajes, artículos o leyes) que no aparecen en el resumen de ninguna obra citada en la misma frase. Puede ser un error del redactor o un dato de la obra completa: compruébalo en el original.'))}</p>${(r.cifras || []).length ? r.cifras.map(x => `<div class="fa-find"><b>${esc(x.section)} · ${esc(x.num)}</b><p>${esc(x.frag)}</p><p class="help">${esc(t('Citado: {0}', lb(x.refs)))}</p></div>`).join('') : `<p class="help fa-ok">${esc(t('Todas las cifras del texto figuran en el resumen citado.'))}</p>`}</div>`;
+    h += lista(t('Afirmaciones marcadas sin evidencia'), r.huecosEv, t('El redactor no dejó ninguna marca de evidencia necesaria.'));
+  }
+  h += lista(t('Afirmaciones sin respaldo (agente escéptico)'), A.claims, t('Sin hallazgos, o el agente no se ejecutó.')) + lista(t('Revisor ciego: respaldo, atribución, datos y debates omitidos'), A.cites, t('Sin hallazgos, o el agente no se ejecutó.')) + lista(t('Transiciones entre secciones (agente de coherencia)'), A.thread, t('Sin hallazgos, o el agente no se ejecutó.'));
   if (A.referee && A.referee.length) h += `<div class="card"><h3>${esc(t('Juicio del revisor externo (no calibrado)'))}</h3><p class="help">${esc(t('Autoevaluación del modelo: no es una medida de calidad.'))}</p>${A.referee.map(x => `<div class="fa-find"><b>${esc(x.section)}${x.score != null ? ' · ' + esc(String(x.score)) + '/5' : ''}</b><p>${esc(String(x.text).slice(0, 700))}</p></div>`).join('')}</div>`;
+  const dcl = declaracionIA(r);
+  h += `<div class="card"><h3>${esc(t('Declaración de uso de IA'))}</h3><p class="help" style="margin-top:0">${esc(t('Generada a partir de lo que se ejecutó, en el idioma de la revisión. Completa la parte entre corchetes antes de enviarla. También va como anexo en las descargas.'))}</p><p id="declTxt"><b>${esc(dcl.titulo)}.</b> ${esc(dcl.texto)}</p><div class="actions"><button class="btn btn-ghost btn-sm" id="btnDecl" type="button">${ico('copy')}<span>${esc(t('Copiar'))}</span></button></div></div>`;
   const u = r.uso;
   h += `<div class="card"><h3>${esc(t('Consumo real de tokens'))}</h3>${u && u.calls ? `<p>${esc(t('{0} tokens de entrada · {1} de salida · {2} llamadas · coste: {3}', nfa(u.in), nfa(u.out), u.calls, u.cost == null ? t('escribe tus precios en Opciones para verlo') : usd(u.cost)))}</p><p class="help">${esc(t('Modelo: {0}', u.model || r.model))}</p><div class="table-wrap"><table><thead><tr><th>${esc(t('Agente'))}</th><th>${esc(t('Llamadas'))}</th><th>${esc(t('Entrada'))}</th><th>${esc(t('Salida'))}</th><th>${esc(t('Coste'))}</th></tr></thead><tbody>${u.by.map(x => `<tr><td><code>${esc(x.agent)}</code></td><td>${x.calls}</td><td>${nfa(x.in)}</td><td>${nfa(x.out)}</td><td>${x.cost == null ? '—' : esc(usd(x.cost))}</td></tr>`).join('')}</tbody></table></div>` : `<p class="help">${esc(t('Esta revisión no tiene consumo registrado (ejemplo o entrada archivada).'))}</p>`}</div>`;
   el.innerHTML = h;
 }
 
+$('audBody').addEventListener('click', async e => { if (!e.target.closest('#btnDecl') || !S.run) return; const d = declaracionIA(S.run); try { await navigator.clipboard.writeText(d.titulo + '. ' + d.texto); toast(t('Copiado al portapapeles')); } catch { toast(t('No se pudo copiar: usa Markdown o Texto')); } });
+
 /* ── 7 · lagunas ── */
 function pintaHuecos() {
-  const r = S.run, el = $('gapBody'); if (!r || !r.gaps) { el.innerHTML = vacio(t('Las lagunas detectadas aparecerán aquí si activas el agente detector al generar.'), 'target'); return; }
-  const trozos = r.gaps.split(/(?=^\s*GAP\s*\[?\d+\]?\s*:)/im).map(x => x.trim()).filter(Boolean);
-  el.innerHTML = (r.ejemplo ? `<p class="fa-banner info">${esc(t('Ejemplo de demostración: contenido ficticio.'))}</p>` : '') + trozos.map((g, i) => { const ls = marcasLegibles(g.replace(/^\s*GAP\s*\[?\d+\]?\s*:\s*/i, ''), r.corpus, r.outLang).split('\n'); return `<div class="card"><h3 class="fa-gap-t">${esc(t('Laguna {0}', i + 1))}: ${esc(ls[0].trim())}</h3><p class="fa-gap-b">${esc(ls.slice(1).join('\n').trim()).replace(/\n/g, '<br>')}</p></div>`; }).join('');
+  const r = S.run, el = $('gapBody'); if (!r || (!r.gaps && !r.contra)) { el.innerHTML = vacio(t('Las lagunas detectadas aparecerán aquí si activas el agente detector al generar.'), 'target'); return; }
+  const contra = r.contra ? `<div class="card"><h3>${esc(t('Debates entre obras'))}</h3><p class="help" style="margin-top:0">${esc(t('Detectados al comparar las fichas de las obras. El redactor los recibió para presentarlos como debate, no como consenso.'))}</p>${r.contra.split('\n').map(l => `<div class="fa-find"><p>${esc(marcasLegibles(l.replace(/^\s*[A-ZÁÉÍÓÚÊÇ]+\s*:\s*/, ''), r.corpus, r.outLang))}</p></div>`).join('')}</div>` : '';
+  const trozos = (r.gaps || '').split(/(?=^\s*GAP\s*\[?\d+\]?\s*:)/im).map(x => x.trim()).filter(Boolean);
+  el.innerHTML = (r.ejemplo ? `<p class="fa-banner info">${esc(t('Ejemplo de demostración: contenido ficticio.'))}</p>` : '') + contra + trozos.map((g, i) => { const ls = marcasLegibles(g.replace(/^\s*GAP\s*\[?\d+\]?\s*:\s*/i, ''), r.corpus, r.outLang).split('\n'); return `<div class="card"><h3 class="fa-gap-t">${esc(t('Laguna {0}', i + 1))}: ${esc(ls[0].trim())}</h3><p class="fa-gap-b">${esc(ls.slice(1).join('\n').trim()).replace(/\n/g, '<br>')}</p></div>`; }).join('');
 }
 
 /* ── 8 · historial ── */

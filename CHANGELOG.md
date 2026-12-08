@@ -5,6 +5,29 @@ y [Versionado Semántico](https://semver.org/lang/es/).
 
 ---
 
+## [3.2.0] — 2026-12-08
+
+Evidencia anclada a los resúmenes, adaptada a humanidades, ciencias sociales y derecho, sin pasos nuevos para la persona usuaria.
+
+### Añadido
+- **Fichas de las obras** (agente `extractor`, ~1 llamada por cada 10 obras con resumen): enfoque, fuentes analizadas, tesis, si es **tesis propia o posición ajena** que la obra solo expone o critica, y una frase literal del resumen. El código comprueba que la frase figura en el resumen; si no, el redactor recibe el resumen. Las obras sin resumen se citan por su título. Descarga en CSV.
+- **Debates entre obras** (agente `contra`, 1 llamada): interpretaciones, escuelas o posiciones doctrinales enfrentadas; se conservan solo las líneas con dos índices válidos, el redactor los recibe para presentarlos como debate y aparecen en la sección Lagunas.
+- **`[EVIDENCIA NECESARIA: …]`**: el redactor deja la marca en vez de afirmar sin respaldo (en el idioma de la revisión); la Auditoría las lista y cuenta.
+- **Números comprobados por código**: cantidades, porcentajes, artículos o leyes de una frase con [n] deben aparecer en el resumen de alguna de las obras citadas; los que no, se listan en la Auditoría.
+- **Declaración de uso de IA** generada a partir de lo que se ejecutó, en la Auditoría y como Anexo C de las descargas.
+- Campo opcional **«Alcance: qué entra y qué no»**, que reciben el explorador, el redactor y el metodólogo.
+
+### Cambiado
+- El redactor, el revisor base, el localizador y la pasada de cobertura trabajan con las fichas, con reglas para no atribuir a la autoría lo que solo expone, no dar por asentado lo discutido y no inventar fechas, normas, artículos ni sentencias.
+- El agente `verifier` pasa a ser un **revisor ciego**: recibe solo la sección y las fichas de lo que cita (antes, solo títulos) y revisa respaldo, atribución, datos y debates omitidos.
+- La **metodología** ya no inventa criterios de inclusión ni procedimientos: el metodólogo recibe los pasos realmente ejecutados (incluido que no se leyeron textos completos ni bases oficiales de legislación o jurisprudencia).
+
+### Corregido
+- Un aviso de límite por minuto se mostraba como «tu cuenta no tiene saldo» y no se reintentaba. Los 429 se clasifican ahora por su código y los límites por minuto se reintentan con la espera que pide el proveedor.
+- Los errores de clave, permisos o saldo quedaban ocultos (el explorador los anotaba como «no devolvió JSON válido»). Ahora detienen la revisión en el acto con el mensaje original del proveedor, y un 403 ya no se presenta como clave no reconocida.
+
+---
+
 ## [3.1.1] — 2026-11-22
 
 ### Cambiado
